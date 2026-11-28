@@ -20,17 +20,24 @@ from redaccion import CONTENT_RULES  # noqa: E402
 
 TIMEOUT = 5
 ALLOW_MARK = "reglas:permitir"
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+# Con N+1 arrobas, el diff combinado de un merge de N padres (un solo padre: el diff normal).
+HUNK_RE = re.compile(r"^(@{2,})(?: -\d+(?:,\d+)?)+ \+(\d+)(?:,\d+)? \1")
+COMBINED_HEADERS = ("diff --cc ", "diff --combined ")
 SAT_RE = re.compile(r"\bSAT\b")
 GH_RE = re.compile(r"\bgh\s+(?:(?:-R|--repo)[\s=]+\S+\s+)?(?:issue|pr)\s+(?:create|comment|edit|review)\b")
 GH_REPO_RE = re.compile(r"(?:^|\s)(?:-R|--repo)(?:\s+|=)([\w.-]+/[\w.-]+)")
 BODY_FILE_RE = re.compile(r'(?:^|\s)(?:--body-file|-F)(?:\s+|=)(?:"([^"]+)"|\'([^\']+)\'|(\S+))')
+# Los ficheros que `gh api` lee: `--input ruta` y los campos `-F clave=@ruta`.
+API_FILE_RE = re.compile(r"""(?:^|\s)(?:--input(?:\s+|=)|(?:--field(?:\s+|=)|-F=?)(?=["']?[\w\[\]-]+=["']?@))"""
+                         r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
 MAX_BODY = comandos.MAX_BODY
 MAX_UNTRACKED_FILES = 2000
 MAX_UNTRACKED_BYTES = 8 * MAX_BODY
 COMMIT_RE = re.compile(r"\bgit\s+commit\b")
 PUSH_RE = re.compile(r"\bgit\s+push\b")
 DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--no-textconv", "--unified=0")
+# Línea que abre cada commit en el parche de un push; impredecible para que ningún fichero la imite.
+COMMIT_MARK = "reglas-commit-" + os.urandom(8).hex() + "="
 # Opciones de `git commit` que llevan valor: sin saltarlo, un mensaje parecería una opción o una ruta.
 COMMIT_LONG_VALUE = {"--message", "--file", "--author", "--date", "--reuse-message", "--reedit-message",
                      "--template", "--fixup", "--squash", "--cleanup", "--trailer", "--pathspec-from-file"}
@@ -51,11 +58,17 @@ class Unlocated(Doubt):
 
 
 def emit(decision, reason):
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": decision,
-        "permissionDecisionReason": reason,
-    }}, ensure_ascii=False))
+    """«deny» y «ask» deciden. «aviso» solo informa: sin permissionDecision el comando sigue la
+    confirmación normal de permisos de Claude Code, que un «allow» se saltaría."""
+    specific = {"hookEventName": "PreToolUse"}
+    output = {"hookSpecificOutput": specific}
+    if decision == "aviso":
+        output["systemMessage"] = reason
+        specific["additionalContext"] = reason
+    else:
+        specific["permissionDecision"] = decision
+        specific["permissionDecisionReason"] = reason
+    print(json.dumps(output, ensure_ascii=False))
 
 
 def run(command, cwd, deadline, env=None):
@@ -103,16 +116,30 @@ def staged_patch(root, deadline, env=None):
     return result.stdout
 
 
+def push_patch(root, revisions, deadline, env=None):
+    """Lo que introduce cada commit que se sube. Sin --cc, los de merge salen sin diff."""
+
+    def log(*options):
+        result = run(git_command("log", *options, *revisions, "--"), root, deadline, env)
+        if result.returncode != 0:
+            raise HookFailure("git log de commits pendientes no pudo completarse")
+        return result.stdout
+
+    patch = log("--format=" + COMMIT_MARK + "%H", "--patch", "--cc", *DIFF_OPTIONS)
+    # Un merge que solo renombra un fichero no lo muestra en su parche: sus rutas se añaden aparte.
+    listed = log("--merges", "--cc", "--no-renames", "--format=", "--name-status")
+    for line in listed.splitlines():
+        status, tab, path = line.partition("\t")
+        if tab and status.strip("D"):
+            patch += COMBINED_HEADERS[0] + path + "\n"
+    return patch
+
+
 def pending_patch(root, deadline):
     upstream = run(["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root, deadline)
     if upstream.returncode != 0:
         return None
-    result = run(git_command(
-        "log", "--format=", "--patch", *DIFF_OPTIONS, "@{u}..HEAD", "--",
-    ), root, deadline)
-    if result.returncode != 0:
-        raise HookFailure("git log de commits pendientes no pudo completarse")
-    return result.stdout
+    return push_patch(root, ["@{u}..HEAD"], deadline)
 
 
 def decode_path(value):
@@ -144,13 +171,24 @@ def header_path(line):
     return destination_path(value[marker + 1:]) if marker >= 0 else None
 
 
-def parse_patch(patch, deadline=None):
+def combined_header_path(line):
+    for header in COMBINED_HEADERS:
+        if line.startswith(header):
+            return decode_path(line[len(header):])
+    return None
+
+
+def parse_patch(patch, deadline=None, merged=None):
+    """(rutas, líneas añadidas por ruta). En el conjunto `merged` quedan además, como (commit, ruta, línea),
+    las que aporta un merge por sí mismo."""
     paths = []
     added = {}
+    commit = None
     current = None
     deleted = False
     in_diff = False
     new_line = None
+    parents = 1
 
     def finish_file():
         if in_diff and current and not deleted:
@@ -159,40 +197,48 @@ def parse_patch(patch, deadline=None):
     for index, line in enumerate(patch.splitlines()):
         if not index % 1000:
             check_time(deadline)
-        if line.startswith("diff --git "):
+        if line.startswith(COMMIT_MARK):
             finish_file()
-            current = header_path(line)
+            commit = line[len(COMMIT_MARK):]
+            in_diff = False
+            continue
+        if line.startswith(("diff --git ", *COMBINED_HEADERS)):
+            finish_file()
+            current = header_path(line) if line.startswith("diff --git ") else combined_header_path(line)
             deleted = False
             in_diff = True
             new_line = None
             continue
         if not in_diff:
             continue
-        if line.startswith("deleted file mode"):
-            deleted = True
-        elif line.startswith("rename to "):
-            current = decode_path(line[len("rename to "):])
-            deleted = False
-        elif line.startswith("+++ "):
-            value = line[4:]
-            if value == "/dev/null":
+        hunk = HUNK_RE.match(line)
+        if hunk:
+            parents = len(hunk.group(1)) - 1
+            new_line = int(hunk.group(2))
+        elif new_line is None:  # cabecera del fichero
+            if line.startswith("deleted file mode"):
                 deleted = True
-            else:
-                current = destination_path(value)
+            elif line.startswith("rename to "):
+                current = decode_path(line[len("rename to "):])
                 deleted = False
-            new_line = None
+            elif line.startswith("+++ "):
+                value = line[4:]
+                if value == "/dev/null":
+                    deleted = True
+                else:
+                    current = destination_path(value)
+                    deleted = False
         else:
-            hunk = HUNK_RE.match(line)
-            if hunk:
-                new_line = int(hunk.group(1))
-            elif line.startswith("+") and not line.startswith("+++"):
-                if current and not deleted and new_line is not None:
-                    added.setdefault(current, []).append((new_line, line[1:]))
-                    new_line += 1
-            elif line.startswith("-") and not line.startswith("---"):
+            # Una columna por padre: «-» no está en el resultado; todo «+», no venía de ningún padre.
+            marks = line[:parents]
+            if len(marks) < parents or marks.strip(" +"):
                 continue
-            elif line.startswith(" ") and new_line is not None:
-                new_line += 1
+            if marks == "+" * parents and current and not deleted:
+                entry = (new_line, line[parents:])
+                added.setdefault(current, []).append(entry)
+                if merged is not None and parents > 1:
+                    merged.add((commit, current, new_line))
+            new_line += 1
     finish_file()
     return paths, added
 
@@ -285,8 +331,8 @@ def scan_entries(paths, added, allowed_paths, deadline=None):
     return findings
 
 
-def scan_patch(patch, allowed_paths, deadline=None):
-    paths, added = parse_patch(patch, deadline)
+def scan_patch(patch, allowed_paths, deadline=None, merged=None):
+    paths, added = parse_patch(patch, deadline, merged)
     return scan_entries(paths, added, allowed_paths, deadline), added
 
 
@@ -316,20 +362,38 @@ def read_gitleaks_report(report_path, returncode):
     return report
 
 
-def gitleaks_scan(executable, root, actions, deadline, allowed_paths, added_by_action, log_opts=None):
+def gitleaks_passes(action, log_opts, merged):
+    """(suborden y opciones, líneas de merge a las que se limitan sus hallazgos) de cada ejecución."""
+    if action == "commit":
+        return [(["protect", "--staged"], None)]
+    revisions = log_opts or "@{u}..HEAD"
+    passes = [(["detect", "--log-opts=" + revisions], None)]
+    if merged:
+        # gitleaks no lee diffs combinados: los merges van contra su primer padre y solo cuenta lo
+        # que aporta el propio merge, no lo que ya traía la otra rama.
+        passes.append((["detect", "--log-opts=--merges --diff-merges=first-parent " + revisions], merged))
+    return passes
+
+
+def introduced_by_merge(merged, commit, path, line):
+    """Si el hallazgo cae en una línea que aporta ese merge; sin commit en el informe, la de cualquiera."""
+    return any(name == path and number == line and (sha or "").startswith(commit)
+               for sha, name, number in merged)
+
+
+def gitleaks_scan(executable, root, actions, deadline, allowed_paths, added_by_action, log_opts=None,
+                  merged=None):
     findings = []
     warnings = []
+    runs = [(action, options, only) for action in actions
+            for options, only in gitleaks_passes(action, log_opts, merged)]
     with tempfile.TemporaryDirectory(prefix="reglas-gitleaks-") as directory:
-        for index, action in enumerate(actions):
+        for index, (action, options, only) in enumerate(runs):
             report_path = os.path.join(directory, "informe-{0}.json".format(index))
             command = [
-                executable, "detect", "--source", root, "--no-banner",
+                executable, *options, "--source", root, "--no-banner",
                 "--report-format", "json", "--report-path", report_path,
             ]
-            if action == "commit":
-                command.append("--staged")
-            else:
-                command.append("--log-opts=" + (log_opts or "@{u}..HEAD"))
             try:
                 result = run(command, root, deadline)
                 if result.returncode not in (0, 1):
@@ -349,6 +413,8 @@ def gitleaks_scan(executable, root, actions, deadline, allowed_paths, added_by_a
                     line = int(item.get("StartLine") or 1)
                 except (TypeError, ValueError):
                     line = 1
+                if only is not None and not introduced_by_merge(only, str(item.get("Commit") or ""), path, line):
+                    continue
                 if path_allowed(path, allowed_paths) or inline_allowed(added, path, line):
                     continue
                 value = str(item.get("Secret") or item.get("Match") or "")
@@ -419,8 +485,8 @@ def active_text(texts):
 
 
 def without_references(text):
-    """La ruta de --body-file y el valor de -R no se revisan como texto; el fichero sí."""
-    return BODY_FILE_RE.sub(" ", GH_REPO_RE.sub(" ", text))
+    """La ruta de un fichero que gh lee y el valor de -R no se revisan como texto; el contenido sí."""
+    return BODY_FILE_RE.sub(" ", GH_REPO_RE.sub(" ", API_FILE_RE.sub(" ", text)))
 
 
 def split_command(command, calls):
@@ -469,12 +535,12 @@ def unparsed_calls(command, cwd):
 
 
 def github_text_check(command, cwd, deadline, analysis=None):
-    """Textos de gh issue/pr: secretos siempre; hosts, IPs, usuarios y rutas si el repo destino es público."""
+    """Textos de gh issue/pr/api: secretos siempre; hosts, IPs, usuarios y rutas si el repo destino es público."""
     calls = analysis.gh if analysis else []
+    if GH_RE.search(command) and all(call.api for call in calls):
+        calls = calls + unparsed_calls(command, cwd)
     if not calls:
-        if not GH_RE.search(command):
-            return None
-        calls = unparsed_calls(command, cwd)
+        return None
     own, rest = split_command(command, calls)
     everything = [without_references(command)] + [text for call in calls for text in call.textos]
     secrets = redaccion.buscar_secretos(active_text(everything))
@@ -499,9 +565,9 @@ def github_text_check(command, cwd, deadline, analysis=None):
             questions.append(("Anti-filtraciones: el texto contiene {0} y no se pudo comprobar si el repo destino es público "
                               "(`gh repo view --json visibility`). ¿Seguro que es privado?").format(summary))
         if call.ilegible and visibility in ("PUBLIC", None):
-            questions.append("Anti-filtraciones: no se puede leer de antemano el título o el cuerpo del issue o PR y el repo "
-                             "destino {0}. Revisa lo que se va a publicar antes de aprobar (o escríbelo en un fichero y "
-                             "usa --body-file).".format("es público" if visibility else "puede ser público"))
+            questions.append("Anti-filtraciones: no se puede leer de antemano todo lo que gh va a publicar y el repo "
+                             "destino {0}. Revísalo antes de aprobar (o dalo escrito: --title y --body-file; con "
+                             "gh api, -F body=@fichero).".format("es público" if visibility else "puede ser público"))
     if questions:
         return "ask", " ".join(dict.fromkeys(questions))
     return None
@@ -578,6 +644,7 @@ class Review:
         self.warnings = []
         self.doubts = []
         self.gitleaks = {}  # (raíz, acción, rango) -> líneas añadidas
+        self.merged = {}  # (raíz, acción, rango) -> (commit, ruta, línea) que aporta un merge
 
     def git(self, args, cwd, env):
         return run(args, cwd, self.deadline, env)
@@ -589,10 +656,13 @@ class Review:
         return result.stdout
 
     def scan(self, patch, allowed_paths, root=None, action=None, log_opts=None):
-        findings, added = scan_patch(patch, allowed_paths, self.deadline)
+        merged = set()
+        findings, added = scan_patch(patch, allowed_paths, self.deadline, merged)
         self.findings.extend(findings)
         if action:
             self.job(root, action, log_opts, added)
+            if merged:
+                self.merged.setdefault((root, action, log_opts), set()).update(merged)
 
     def job(self, root, action, log_opts, added):
         lines = self.gitleaks.setdefault((root, action, log_opts), {})
@@ -818,8 +888,7 @@ class Review:
         revisions = self.push_range(call, root, env)
         if revisions is None:
             return
-        patch = self.output(git_command("log", "--format=", "--patch", *DIFF_OPTIONS, *revisions, "--"),
-                            root, env, "git log de commits pendientes no pudo completarse")
+        patch = push_patch(root, revisions, self.deadline, env)
         self.scan(patch, allowed_paths, root, "push", " ".join(revisions))
 
     def invoke(self, call, adds, unchecked_add):
@@ -887,7 +956,8 @@ class Review:
         for (root, action, log_opts), added in self.gitleaks.items():
             try:
                 extra, warnings = gitleaks_scan(
-                    executable, root, [action], self.deadline, load_allowed_paths(root), {action: added}, log_opts)
+                    executable, root, [action], self.deadline, load_allowed_paths(root), {action: added}, log_opts,
+                    self.merged.get((root, action, log_opts)))
             except (HookFailure, OSError) as error:
                 extra, warnings = [], ["gitleaks no pudo ejecutarse ({0})".format(type(error).__name__)]
             self.findings.extend(extra)
@@ -903,8 +973,8 @@ class Review:
                      "Compruébalo antes de aprobar.".format("; ".join(dict.fromkeys(self.doubts)))
             return "ask", reason + (" Avisos: " + warnings if warnings else "")
         if warnings:
-            return "allow", "Anti-filtraciones: revisión propia sin hallazgos, pero {0}; se permite la operación.".format(
-                warnings)
+            return "aviso", ("Anti-filtraciones: revisión propia sin hallazgos, pero {0}. "
+                             "Sigue la confirmación normal de permisos.").format(warnings)
         return None
 
 
@@ -917,25 +987,16 @@ def git_check(command, cwd, deadline, analysis=None):
                     if len(pattern.findall(command)) > plain.count(kind)}
     if not unrecognized and not recognized:
         return None
-    # Formas que antes el hook ni miraba (`git -C …`): pueden bloquear o preguntar, pero un fallo o un
-    # aviso no emite «allow», que se saltaría la confirmación de permisos de Claude Code.
-    new_form = not (COMMIT_RE.search(command) or PUSH_RE.search(command))
-    try:
-        review = Review(deadline)
-        review.invocations(calls, cwd)
-        if unrecognized:
-            try:
-                review.textual(command, cwd, unrecognized)
-            except HookFailure:
-                if not recognized:
-                    raise
-        review.run_gitleaks()
-        decision = review.decision()
-    except Exception:
-        if new_form:
-            return None
-        raise
-    return None if new_form and decision and decision[0] == "allow" else decision
+    review = Review(deadline)
+    review.invocations(calls, cwd)
+    if unrecognized:
+        try:
+            review.textual(command, cwd, unrecognized)
+        except HookFailure:
+            if not recognized:
+                raise
+    review.run_gitleaks()
+    return review.decision()
 
 
 def analyze(command, cwd, deadline):
@@ -972,7 +1033,7 @@ def main():
     except Exception as error:
         if not github:
             raise
-        git = ("allow", "No se pudo revisar la parte de git ({0}).".format(type(error).__name__))
+        git = ("aviso", "No se pudo revisar la parte de git ({0}).".format(type(error).__name__))
     if git and git[0] == "deny":
         emit(*git)
     elif github:
@@ -985,7 +1046,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        emit("allow", "Anti-filtraciones: fallo interno ({0}); se permite la operación.".format(
-            type(error).__name__,
-        ))
+        emit("aviso", "Anti-filtraciones: fallo interno ({0}); no se revisó el comando y sigue la confirmación "
+                      "normal de permisos.".format(type(error).__name__))
     sys.exit(0)

@@ -28,11 +28,13 @@ def cargar_af():
 
 def revisar(af, root, deadline, patch, accion, log_opts=None):
     permitidas = af.load_allowed_paths(root)
-    hallazgos, anadidas = af.scan_patch(patch, permitidas)
+    de_merges = set()
+    hallazgos, anadidas = af.scan_patch(patch, permitidas, merged=de_merges)
     avisos = []
     ejecutable = shutil.which('gitleaks')
     if ejecutable:
-        extra, avisos = af.gitleaks_scan(ejecutable, root, [accion], deadline, permitidas, {accion: anadidas}, log_opts)
+        extra, avisos = af.gitleaks_scan(ejecutable, root, [accion], deadline, permitidas, {accion: anadidas},
+                                         log_opts, de_merges)
         hallazgos.extend(extra)
     hallazgos = af.unique_findings(hallazgos)
     return af.decision_reason(hallazgos, avisos) if hallazgos else None
@@ -64,11 +66,7 @@ def pre_push(af, deadline, entrada):
             return ('Push a {0} bloqueado: se hace solo con confirmación del usuario y '
                     '`git push origin main --no-verify`.'.format(remota.rsplit('/', 1)[-1]))
         rango = [local, '--not', '--remotes'] if remoto == CEROS else [remoto + '..' + local]
-        resultado = af.run(af.git_command('log', '--format=', '--patch', '--no-color', '--no-ext-diff',
-                                          '--no-textconv', '--unified=0', *rango, '--'), root, deadline)
-        if resultado.returncode != 0:
-            raise af.HookFailure('git log de commits a empujar no pudo completarse')
-        motivo = revisar(af, root, deadline, resultado.stdout, 'push', ' '.join(rango))
+        motivo = revisar(af, root, deadline, af.push_patch(root, rango, deadline), 'push', ' '.join(rango))
         if motivo:
             return motivo
     return None

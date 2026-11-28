@@ -521,7 +521,7 @@ class AntiFiltracionesTests(unittest.TestCase):
             with self.subTest(comando=comando):
                 result = self.run_hook(comando)
                 if result.stdout:
-                    self.assertEqual(self.decision(result)["permissionDecision"], "allow")
+                    self.assert_aviso(result)
 
     # --- Carpetas que dependen de lo que pase al ejecutar ---
 
@@ -597,10 +597,10 @@ class AntiFiltracionesTests(unittest.TestCase):
             with self.subTest(comando=comando):
                 self.assert_passes(self.run_hook(comando))
 
-    def test_fallo_interno_en_formas_nuevas_no_decide(self):
+    def test_fallo_interno_con_git_en_formas_no_literales_avisa_sin_decidir(self):
         empty_bin = Path(self.temporary.name) / "sin-git"
         empty_bin.mkdir()
-        self.assert_passes(self.run_hook("git -C . commit -m x", path=empty_bin))
+        self.assert_aviso(self.run_hook("git -C . commit -m x", path=empty_bin), "fallo interno")
 
     # --- Remotos nuevos y ficheros escritos en el mismo comando ---
 
@@ -688,26 +688,205 @@ class AntiFiltracionesTests(unittest.TestCase):
         self.stage("normal.txt")
         self.assert_denied(self.run_hook(), "normal.txt", "abcdEFGH123456", "abcd")
 
-    def test_fallo_interno_deja_pasar_y_avisa(self):
+    # --- gitleaks ---
+
+    # Opciones que admite cada subcomando (gitleaks 8.18 a 8.30); con otra, sale con código 126.
+    GITLEAKS_ESTRICTO = (
+        "import json, sys\n"
+        "comunes = {'--source', '--no-banner', '--report-format', '--report-path', '--log-opts'}\n"
+        "propias = {'detect': set(), 'protect': {'--staged'}}\n"
+        "validas = comunes | propias[sys.argv[1]]\n"
+        "if any(a.startswith('--') and a.partition('=')[0] not in validas for a in sys.argv[2:]):\n"
+        "    sys.exit(126)\n"
+        "ruta = sys.argv[sys.argv.index('--report-path') + 1]\n"
+        "with open(ruta, 'w') as informe:\n"
+        "    json.dump([{'File': 'normal.txt', 'StartLine': 1, 'Secret': 'abcdEFGH123456'}], informe)\n"
+        "sys.exit(1)\n"
+    )
+
+    def test_gitleaks_recibe_opciones_validas_al_revisar_lo_preparado(self):
+        self.install_fake_gitleaks(self.GITLEAKS_ESTRICTO)
+        self.write("normal.txt", "contenido normal\n")
+        self.stage("normal.txt")
+        self.assert_denied(self.run_hook(), "normal.txt", "abcdEFGH123456", "abcd")
+
+    def test_gitleaks_recibe_opciones_validas_al_revisar_un_push(self):
+        self.install_fake_gitleaks(self.GITLEAKS_ESTRICTO)
+        self.remoto_publicado()
+        self.commit_limpio("normal.txt")
+        self.assert_denied(self.run_hook("git push origin HEAD"), "normal.txt", "abcdEFGH123456", "abcd")
+
+    # --- Fallos y avisos: informan, pero no deciden sobre el permiso ---
+
+    def assert_aviso(self, result, *textos):
+        """Sin permissionDecision el comando sigue el flujo normal de permisos; «allow» se lo saltaría."""
+        self.assertEqual(result.returncode, 0, result.stderr)
+        salida = json.loads(result.stdout)
+        propia = salida["hookSpecificOutput"]
+        self.assertEqual(propia["hookEventName"], "PreToolUse")
+        self.assertNotIn("permissionDecision", propia)
+        for texto in textos:
+            self.assertIn(texto, salida["systemMessage"])
+            self.assertIn(texto, propia["additionalContext"])
+
+    def test_fallo_interno_avisa_sin_decidir(self):
         empty_bin = Path(self.temporary.name) / "sin-git"
         empty_bin.mkdir()
         self.write("normal.txt", "contenido normal\n")
         self.stage("normal.txt")
-        output = self.decision(self.run_hook(path=empty_bin))
-        self.assertEqual(output["permissionDecision"], "allow")
-        self.assertIn("fallo interno", output["permissionDecisionReason"])
-        self.assertIn("se permite la operación", output["permissionDecisionReason"])
+        for comando in ("git commit -m x", "git push", "git commit -m x && rm -rf algo"):
+            with self.subTest(comando=comando):
+                self.assert_aviso(self.run_hook(comando, path=empty_bin), "fallo interno")
 
-    def test_gitleaks_con_timeout_deja_pasar_y_avisa(self):
+    def test_entrada_que_no_se_puede_leer_avisa_sin_decidir(self):
+        result = subprocess.run([sys.executable, "-I", str(HOOK)], input="no es JSON", cwd=self.repo,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                                timeout=10, check=False)
+        self.assert_aviso(result, "fallo interno")
+
+    def test_gitleaks_con_timeout_avisa_sin_decidir(self):
         self.install_fake_gitleaks("import time\ntime.sleep(10)\n")
         self.write("normal.txt", "contenido normal\n")
         self.stage("normal.txt")
         started = time.monotonic()
-        output = self.decision(self.run_hook())
+        result = self.run_hook()
         self.assertLess(time.monotonic() - started, 8)
-        self.assertEqual(output["permissionDecision"], "allow")
-        self.assertIn("tiempo interno agotado", output["permissionDecisionReason"])
-        self.assertIn("se permite la operación", output["permissionDecisionReason"])
+        self.assert_aviso(result, "tiempo interno agotado")
+
+    def test_gitleaks_que_falla_avisa_sin_decidir(self):
+        self.install_fake_gitleaks("import sys\nsys.exit(126)\n")
+        self.write("normal.txt", "contenido normal\n")
+        self.stage("normal.txt")
+        for comando in ("git commit -m x", "git -C . commit -m x"):
+            with self.subTest(comando=comando):
+                self.assert_aviso(self.run_hook(comando), "gitleaks")
+
+    # --- Commits de merge pendientes de subir ---
+
+    def git_sin_comprobar(self, *args):
+        subprocess.run([GIT, *args], cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+
+    def rama_lateral(self, nombre, relativo, contenido="lateral\n"):
+        base = self.rama()
+        self.git("switch", "-q", "-c", nombre)
+        self.write(relativo, contenido)
+        self.stage(relativo)
+        self.git("commit", "-q", "-m", nombre)
+        self.git("switch", "-q", base)
+
+    def merge_con_cambio(self, relativo, contenido, ramas=("lateral",)):
+        """Merge pendiente de subir en el que `relativo` solo aparece en el propio commit de merge."""
+        self.remoto_publicado()
+        for nombre in ramas:
+            self.rama_lateral(nombre, nombre + ".txt")
+        self.commit_limpio("principal.txt")
+        self.git("merge", "-q", "--no-ff", "--no-commit", *ramas)
+        self.write(relativo, contenido)
+        self.stage(relativo)
+        self.git("commit", "-q", "-m", "merge")
+
+    def test_push_revisa_lo_que_introduce_un_merge(self):
+        self.merge_con_cambio("resuelto.txt", LINEA_SECRETA)
+        for comando in ("git push origin HEAD", "git -C . push origin HEAD", "git push --all origin",
+                        'bash -c "git push origin HEAD"'):
+            with self.subTest(comando=comando):
+                self.assert_secreto(self.run_hook(comando), "resuelto.txt")
+
+    def test_push_con_upstream_revisa_lo_que_introduce_un_merge(self):
+        self.configure_upstream()
+        self.rama_lateral("lateral", "lateral.txt")
+        self.git("merge", "-q", "--no-ff", "--no-commit", "lateral")
+        self.write("resuelto.txt", LINEA_SECRETA)
+        self.stage("resuelto.txt")
+        self.git("commit", "-q", "-m", "merge")
+        self.assert_secreto(self.run_hook("git push"), "resuelto.txt")
+        self.assert_secreto(self.run_hook("echo 'git push'"), "resuelto.txt")
+
+    def test_push_revisa_la_resolucion_de_un_conflicto(self):
+        ruta = self.seguido()
+        self.remoto_publicado()
+        self.rama_lateral("lateral", ruta, "lateral\n")
+        self.write(ruta, "principal\n")
+        self.git("commit", "-q", "-am", "principal")
+        self.git_sin_comprobar("merge", "--no-ff", "lateral")
+        self.write(ruta, "nada\n" + LINEA_SECRETA)
+        self.stage(ruta)
+        self.git("commit", "-q", "-m", "merge")
+        reason = self.assert_secreto(self.run_hook("git push origin HEAD"), ruta)
+        self.assertIn(ruta + ":2:", reason)
+
+    def test_push_revisa_un_merge_de_varias_ramas(self):
+        self.merge_con_cambio("resuelto.txt", LINEA_SECRETA, ("una", "dos"))
+        self.assert_secreto(self.run_hook("git push origin HEAD"), "resuelto.txt")
+
+    def test_push_revisa_un_env_creado_en_un_merge(self):
+        self.merge_con_cambio("conf/.env", "A=1\n")
+        output = self.decision(self.run_hook("git push origin HEAD"))
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn("conf/.env:1", output["permissionDecisionReason"])
+
+    def test_merge_de_contenido_ya_publicado_no_se_marca(self):
+        self.remoto_publicado()
+        self.rama_lateral("publicada", "ya-publicado.txt", LINEA_SECRETA)
+        self.git("update-ref", "refs/remotes/origin/publicada", "refs/heads/publicada")
+        self.commit_limpio("principal.txt")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "publicada")
+        self.assert_passes(self.run_hook("git push origin HEAD"))
+
+    def merge_con_renombrado(self, origen, destino):
+        """Merge pendiente de subir que además renombra (o borra, sin destino) un fichero ya publicado."""
+        self.commit_limpio(origen)
+        self.remoto_publicado()
+        self.rama_lateral("lateral", "lateral.txt")
+        self.commit_limpio("principal.txt")
+        self.git("merge", "-q", "--no-ff", "--no-commit", "lateral")
+        self.git(*(("mv", origen, destino) if destino else ("rm", "-q", origen)))
+        self.git("commit", "-q", "-m", "merge")
+
+    def test_push_revisa_un_renombrado_a_nombre_sensible_en_un_merge(self):
+        self.merge_con_renombrado("config.txt", ".env.prod")
+        output = self.decision(self.run_hook("git push origin HEAD"))
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn(".env.prod:1", output["permissionDecisionReason"])
+
+    def test_push_no_marca_un_fichero_sensible_que_el_merge_borra(self):
+        self.merge_con_renombrado("viejo.pem", None)
+        self.assert_passes(self.run_hook("git push origin HEAD"))
+
+    # gitleaks lee `git log -p`: de un merge solo ve algo si se le pide el diff contra el primer padre.
+    GITLEAKS_EN_MERGES = (
+        "import json, subprocess, sys\n"
+        "ruta = sys.argv[sys.argv.index('--report-path') + 1]\n"
+        "pedido = any('--diff-merges=first-parent' in a for a in sys.argv)\n"
+        "commit = subprocess.run([GIT, 'rev-parse', 'REVISION'], stdout=subprocess.PIPE, text=True).stdout.strip()\n"
+        "hallazgos = [{'File': nombre, 'StartLine': 1, 'Commit': commit, 'Secret': 'abcdEFGH123456'}\n"
+        "             for nombre in NOMBRES]\n"
+        "with open(ruta, 'w') as informe:\n"
+        "    json.dump(hallazgos if pedido else [], informe)\n"
+        "sys.exit(1 if pedido else 0)\n"
+    )
+
+    def gitleaks_en_merge(self, nombre, revision="HEAD"):
+        """gitleaks falso que, contra el primer padre, señala la línea 1 de `nombre` en `revision`."""
+        cuerpo = self.GITLEAKS_EN_MERGES.replace("NOMBRES", repr([nombre]))
+        self.install_fake_gitleaks(cuerpo.replace("GIT", repr(GIT)).replace("REVISION", revision))
+
+    def test_gitleaks_revisa_lo_que_introduce_un_merge(self):
+        self.gitleaks_en_merge("resuelto.txt")
+        self.merge_con_cambio("resuelto.txt", "contenido normal\n")
+        self.assert_denied(self.run_hook("git push origin HEAD"), "resuelto.txt", "abcdEFGH123456", "abcd")
+
+    def test_gitleaks_en_un_merge_ignora_lo_que_ya_traian_las_ramas(self):
+        # Contra el primer padre, lo que trae la rama unida parece nuevo; no lo ha introducido el merge.
+        self.gitleaks_en_merge("lateral.txt")
+        self.merge_con_cambio("resuelto.txt", "contenido normal\n")
+        self.assert_passes(self.run_hook("git push origin HEAD"))
+
+    def test_gitleaks_en_un_merge_distingue_el_commit(self):
+        # Misma ruta y línea que lo que aporta el merge, pero señalada en otro commit.
+        self.merge_con_cambio("resuelto.txt", "contenido normal\n")
+        self.gitleaks_en_merge("resuelto.txt", "HEAD^1")
+        self.assert_passes(self.run_hook("git push origin HEAD"))
 
 
 class AntiFiltracionesGhTests(unittest.TestCase):
@@ -935,6 +1114,14 @@ class AntiFiltracionesGhTests(unittest.TestCase):
         "gh pr comment 1 -F <(generar-informe)",
         'read -r B; gh pr comment 1 -b "$B"',
         'gh issue create -R acme/web -t "$(generar-informe)" -b x',
+        # El título o el cuerpo salen de los commits.
+        "gh pr create --fill",
+        "gh pr create -f",
+        "gh pr new --fill-first",
+        "gh pr create --fill-verbose --base main",
+        "gh pr create --fill=true -t t",
+        "gh pr create -b limpio -f",
+        "gh pr create -fd",
     )
 
     def test_cuerpo_ilegible_pregunta_si_el_repo_es_publico_o_desconocido(self):
@@ -956,10 +1143,121 @@ class AntiFiltracionesGhTests(unittest.TestCase):
                         'B=limpio; gh pr comment 1 -b "$B"', "gh pr comment 1 -b 'cuesta $5 y `x`'",
                         'gh pr create -t t -b x --head "$(git branch --show-current)"',
                         'gh pr comment "$(ultimo-pr)" -b limpio',
-                        'gh pr review 3 -a -b limpio', "gh pr create --fill",
+                        'gh pr review 3 -a -b limpio',
+                        # Con título y cuerpo explícitos, --fill no publica nada de los commits.
+                        "gh pr create --fill -t t -b limpio", "gh pr create -f --title t --body-file c.md",
+                        "gh pr create --fill=false -t t -b limpio", "gh pr create -f=false -t t -b limpio",
                         'url=$(gh pr create -t t -b limpio) && echo "$url"'):
             with self.subTest(comando=comando):
                 self.assert_decision(comando, None)
+
+    # --- gh api: escrituras en issues, PR y mutaciones GraphQL ---
+
+    def test_gh_api_que_publica_texto_privado_se_bloquea(self):
+        (self.cwd / "c.md").write_text("Servidor 10.20.30.40\n")
+        (self.cwd / "c.json").write_text('{"body": "Servidor 10.20.30.40"}\n')
+        for comando in (
+                "gh api repos/acme/web/issues -f title=t -f body='IP 10.0.0.5'",
+                "gh api -X POST /repos/acme/web/issues/1/comments --field body='IP 10.0.0.5'",
+                "gh api repos/acme/web/pulls/3 --method PATCH --raw-field=body='IP 10.0.0.5'",
+                "gh api https://api.github.com/repos/acme/web/issues -fbody='IP 10.0.0.5'",
+                "gh api repos/{owner}/{repo}/issues/1/comments -f body='IP 10.0.0.5'",
+                'gh api "repos/acme/web/issues/$NUMERO/comments" -f body=\'IP 10.0.0.5\'',
+                "gh api repos/acme/web/pulls/3 -X PATCH -F body=@c.md",
+                "gh api repos/acme/web/issues --field=body=@c.md",
+                "cat c.md | gh api repos/acme/web/issues/1/comments -F body=@-",
+                'B=@c.md; gh api repos/acme/web/issues/1/comments -F body="$B"',
+                "gh api repos/acme/web/issues/1/comments -F body=@<(cat c.md)",
+                "gh api repos/acme/web/issues --input c.json",
+                "gh api repos/acme/web/issues --input=- < c.json",
+                'gh api repos/acme/web/issues -f body="$(cat c.md)"',
+                "gh api -i repos/acme/web/issues -f body='IP 10.0.0.5' --jq .id"):
+            with self.subTest(comando=comando):
+                self.assert_decision(comando, "deny")
+
+    def test_gh_api_mutacion_graphql_con_texto_privado_pregunta(self):
+        # La consulta no dice a qué repo escribe: no se puede dar por público ni por privado.
+        for comando in (
+                "gh api graphql -f query='mutation { addComment(input: {body: \"IP 10.0.0.5\"}) { clientMutationId } }'",
+                "gh api graphql -f query='mutation($b: String!) { x(body: $b) { id } }' -f b='IP 10.0.0.5'"):
+            with self.subTest(comando=comando):
+                self.assert_decision(comando, "ask")
+
+    def test_gh_api_con_secreto_se_bloquea_aunque_el_repo_sea_privado(self):
+        self.visibility("PRIVATE")
+        (self.cwd / "c.md").write_text("token ghp_abcdefgh12345678\n")  # reglas:permitir
+        for comando in ("gh api repos/acme/web/issues -F body=@c.md",
+                        "gh api repos/acme/web/issues/1/comments --input c.md"):
+            with self.subTest(comando=comando):
+                salida = self.assert_decision(comando, "deny")
+                self.assertNotIn("abcdefgh12345678", salida["permissionDecisionReason"])
+
+    def test_gh_api_comprueba_el_repo_de_la_ruta(self):
+        self.visibilidad_por_repo()
+        self.assert_decision("gh api repos/acme/publico/issues -f body='IP 10.0.0.5'", "deny")
+        self.assert_decision("gh api repos/acme/privado/issues -f body='IP 10.0.0.5'", None)
+        self.assert_decision("GH_REPO=acme/publico gh api 'repos/{owner}/{repo}/issues' -f body='IP 10.0.0.5'", "deny")
+        self.assert_decision('gh api "repos/$NO_DEFINIDO/issues" -f body=\'IP 10.0.0.5\'', "ask")
+        self.assert_decision("gh api --hostname git.example.com repos/acme/privado/issues -f body='IP 10.0.0.5'", "ask")
+
+    def test_gh_api_reconoce_la_url_completa_en_cualquier_servidor(self):
+        self.visibilidad_por_repo()
+        self.assert_decision("gh api HTTPS://API.GITHUB.COM/repos/acme/publico/issues -f body='IP 10.0.0.5'", "deny")
+        # En otro servidor no se puede saber si el repo es público.
+        base = "gh api https://git.example.com/api/"
+        for comando in (base + "v3/repos/acme/privado/issues -f body='IP 10.0.0.5'",
+                        base + "graphql -f query='mutation { x(body: \"IP 10.0.0.5\") { id } }'"):
+            with self.subTest(comando=comando):
+                self.assert_decision(comando, "ask")
+        self.assert_decision(base + "v3/repos/acme/privado/issues -f body=ghp_abcdefgh12345678", "deny")  # reglas:permitir
+
+    def test_gh_api_con_gh_host_no_da_el_repo_por_conocido(self):
+        self.visibilidad_por_repo()
+        gh = "gh api repos/acme/privado/issues -f body='IP 10.0.0.5'"
+        for comando in ("GH_HOST=git.example.com " + gh, "export GH_HOST=git.example.com; " + gh,
+                        'GH_HOST="$NO_DEFINIDA" ' + gh):
+            with self.subTest(comando=comando):
+                self.assert_decision(comando, "ask")
+        self.assert_decision("GH_HOST=github.com " + gh, None)
+
+    def test_gh_api_ilegible_pregunta_si_puede_ser_publico(self):
+        comandos = (
+            "gh api repos/acme/web/issues -F body=@no-existe.md",
+            "gh api repos/acme/web/issues/1/comments -f body=\"$(generar-informe)\"",
+            "generar-informe | gh api repos/acme/web/issues --input -",
+            "gh api repos/acme/web/issues --input no-existe.json",
+            'gh api repos/acme/web/issues -f "$CAMPO"',
+            'gh api "$RUTA" -f body=limpio',
+            "gh api graphql -F query=@no-existe.graphql",
+        )
+        for visibilidad, esperada in (("PUBLIC", "ask"), (None, "ask")):
+            self.visibility(visibilidad)
+            for comando in comandos:
+                with self.subTest(visibilidad=visibilidad, comando=comando):
+                    self.assert_decision(comando, esperada)
+
+    def test_gh_api_que_no_publica_o_va_limpio_pasa(self):
+        self.visibility(None)
+        (self.cwd / "c.md").write_text("limpio\n")
+        for comando in (
+                "gh api repos/acme/web/issues",
+                "gh api repos/acme/web/issues --paginate --jq '.[] | .title'",
+                "gh api -X GET repos/acme/web/issues -f creator='10.0.0.5'",
+                "gh api --method=get repos/acme/web/pulls -F per_page=\"$N\"",
+                "gh api repos/acme/web/issues -f body=limpio",
+                "gh api repos/acme/web/issues -F body=@c.md",
+                "gh api graphql -f query='query($n: Int!) { viewer { login } }' -F n=\"$N\"",
+                "gh api user"):
+            with self.subTest(comando=comando):
+                self.assert_decision(comando, None)
+
+    def test_gh_api_la_ruta_de_un_fichero_no_cuenta_como_texto(self):
+        # El fichero no existe: se pregunta por ilegible, sin bloquear por la ruta que lo nombra.
+        for comando in ("gh api repos/acme/web/issues --input /srv/datos/cuerpo.json",
+                        "gh api repos/acme/web/issues --field body=@/srv/datos/cuerpo.md",
+                        "gh api repos/acme/web/issues -F body=@/srv/datos/cuerpo.md"):
+            with self.subTest(comando=comando):
+                self.assert_decision(comando, "ask")
 
     def test_cd_condicional_comprueba_todas_las_carpetas_posibles(self):
         self.visibilidad_por_repo()

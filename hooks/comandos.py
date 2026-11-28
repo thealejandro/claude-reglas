@@ -36,6 +36,15 @@ GH_VERBOS = {"create", "new", "comment", "edit", "review"}
 # Opciones cortas de gh que llevan valor: de ellas depende dónde acaba un grupo como -abc.
 GH_CON_VALOR = {"comment": "bFR", "review": "bFR"}
 GH_CON_VALOR_RESTO = "abBFHlmprRtT"
+# Con ellas `gh pr create` saca de los commits el título y el cuerpo que no se le den.
+GH_RELLENO = ("--fill", "--fill-first", "--fill-verbose")
+GH_API_CORTAS = {"F": "--field", "f": "--raw-field", "H": "--header", "X": "--method", "q": "--jq",
+                 "t": "--template", "p": "--preview"}
+GH_API_CON_VALOR = set(GH_API_CORTAS.values()) | {"--input", "--hostname", "--cache"}
+# De `gh api` solo se revisa lo que escribe en issues y PR; DESCONOCIDO marca un tramo que no se puede saber.
+DESCONOCIDO = "\0"
+GH_API_TEXTO = re.compile(r"repos/([^/]+)/([^/]+)/(?:issues|pulls)(?:/|$)")
+GH_API_OTRO = re.compile(r"repos/[^/\0]+/[^/\0]+/[^/\0]+(?:/|$)")
 # Tramos sin nada especial: se leen de una vez (carácter a carácter, un cuerpo largo agota el tiempo).
 EN_PALABRA = re.compile(r"[^ \t\r\n;&|()<>\\'\"`$]+")
 EN_DOBLES = re.compile(r'[^"\\`$]+')
@@ -475,6 +484,7 @@ class Gh:
         self.repo_desconocido = False
         self.textos = []              # título y cuerpo ya leídos
         self.ilegible = False
+        self.api = False              # es un `gh api`, no un `gh issue`/`gh pr`
 
 
 def tiene_llaves(palabra):
@@ -945,13 +955,37 @@ class Analisis:
         self.git.append(Git(suborden, carpeta, resto, variables, entorno.comun["repo_nuevo"], not indice,
                             alternativas, dict(entorno.comun["ficheros"])))
 
+    def contenido(self, palabra, orden, entorno):
+        """Lo que gh leerá del fichero (o de la entrada estándar) que nombra `palabra`; None si no se sabe."""
+        if self.expandir(palabra, entorno) in ENTRADA_ESTANDAR:
+            return self.entrada(orden, entorno)
+        return self.leer(palabra, entorno)
+
+    def repo_por_entorno(self, gh, entorno, temporales):
+        """Sin repo en la orden: el de GH_REPO o, si no lo hay, el de la carpeta."""
+        if "GH_REPO" in temporales or "GH_REPO" in entorno.variables:
+            gh.repo = temporales.get("GH_REPO", entorno.variables.get("GH_REPO"))
+            gh.repo_desconocido = gh.repo is None
+        else:
+            gh.repo = os.environ.get("GH_REPO") or None
+
     def anotar_gh(self, orden, argumentos, entorno, lugar, temporales):
         carpeta, alternativas = lugar
         gh = Gh(carpeta, orden.tramos if orden.fuente is self.comando else [])
         gh.alternativas = alternativas
+        if argumentos and self.expandir(argumentos[0], entorno) == "api":
+            self.anotar_gh_api(gh, orden, argumentos[1:], entorno, temporales)
+            return
         grupo = verbo = url = repo = None
         cuerpos = []
+        relleno = {}  # opción --fill* -> si queda activada
+        dados = set()  # "t" (título) y "b" (cuerpo) escritos en la orden
         indice = 0
+
+        def activada(valor):
+            texto = self.expandir(valor, entorno)
+            return texto is None or texto.lower() not in ("false", "f", "0")
+
         while indice < len(argumentos):
             palabra = argumentos[indice]
             opcion = palabra.prefijo()
@@ -965,10 +999,18 @@ class Analisis:
                         repo = valor
                     elif valor is not None:
                         cuerpos.append((nombre == "--body-file", valor))
+                        dados.add("t" if nombre == "--title" else "b")
+                elif nombre in GH_RELLENO:
+                    relleno[nombre] = not igual or activada(palabra.tras(len(nombre) + 1))
             elif opcion.startswith("-") and len(opcion) > 1:
                 con_valor = GH_CON_VALOR.get(verbo, GH_CON_VALOR_RESTO) if verbo else "R"
                 for posicion in range(1, len(opcion)):
                     letra = opcion[posicion]
+                    if letra == "f":
+                        if opcion[posicion + 1:posicion + 2] == "=":
+                            relleno["--fill"] = activada(palabra.tras(posicion + 2))
+                            break
+                        relleno["--fill"] = True
                     if letra not in con_valor:
                         continue
                     pegado = palabra.tras(posicion + 1)
@@ -981,6 +1023,7 @@ class Analisis:
                         repo = pegado
                     elif letra in "bFt" and pegado is not None:
                         cuerpos.append((letra == "F", pegado))
+                        dados.add("t" if letra == "t" else "b")
                     break
             else:
                 texto = self.expandir(palabra, entorno)
@@ -1004,24 +1047,124 @@ class Analisis:
         elif repo is not None:
             gh.repo = self.expandir(repo, entorno)
             gh.repo_desconocido = gh.repo is None
-        elif "GH_REPO" in temporales or "GH_REPO" in entorno.variables:
-            gh.repo = temporales.get("GH_REPO", entorno.variables.get("GH_REPO"))
-            gh.repo_desconocido = gh.repo is None
         else:
-            gh.repo = os.environ.get("GH_REPO") or None
+            self.repo_por_entorno(gh, entorno, temporales)
         propio = entorno.copia()
         propio.carpeta = carpeta
         for es_fichero, palabra in cuerpos:
-            if not es_fichero:
-                texto = self.expandir(palabra, propio)
-            elif self.expandir(palabra, propio) in ENTRADA_ESTANDAR:
-                texto = self.entrada(orden, propio)
-            else:
-                texto = self.leer(palabra, propio)
+            texto = self.contenido(palabra, orden, propio) if es_fichero else self.expandir(palabra, propio)
             if texto is None:
                 gh.ilegible = True
             else:
                 gh.textos.append(texto)
+        if grupo == "pr" and verbo in ("create", "new") and any(relleno.values()) and dados != {"t", "b"}:
+            gh.ilegible = True
+        self.gh.append(gh)
+
+    def campo_de_api(self, valor, orden, entorno):
+        """Valor de un `-F`: si empieza por @, gh publica el contenido de ese fichero."""
+        if valor.prefijo().startswith("@"):
+            return self.contenido(valor.tras(1), orden, entorno)
+        texto = self.expandir(valor, entorno)
+        if texto is not None and texto.startswith("@"):
+            return self.contenido(Palabra([Parte("lit", texto[1:], citada=True)]), orden, entorno)
+        return texto
+
+    def anotar_gh_api(self, gh, orden, argumentos, entorno, temporales):
+        """`gh api` que escribe en issues o PR, o una mutación GraphQL."""
+        campos = []  # (es -F, palabra «clave=valor»)
+        opciones = {}  # --method, --input y --hostname
+        ruta = None
+        indice = 0
+        while indice < len(argumentos):
+            palabra = argumentos[indice]
+            opcion = palabra.prefijo()
+            siguiente = argumentos[indice + 1] if indice + 1 < len(argumentos) else None
+            nombre = valor = None
+            if opcion.startswith("--"):
+                larga, igual, _ = opcion.partition("=")
+                if larga in GH_API_CON_VALOR:
+                    nombre = larga
+                    valor = palabra.tras(len(larga) + 1) if igual else siguiente
+                    indice += 0 if igual else 1
+            elif opcion.startswith("-") and len(opcion) > 1:
+                for posicion in range(1, len(opcion)):
+                    if opcion[posicion] not in GH_API_CORTAS:
+                        continue
+                    nombre = GH_API_CORTAS[opcion[posicion]]
+                    valor = palabra.tras(posicion + 1)
+                    if valor.prefijo().startswith("="):
+                        valor = valor.tras(1)
+                    if not valor.partes:
+                        valor = siguiente
+                        indice += 1
+                    break
+            elif ruta is None:
+                ruta = palabra
+            if valor is not None:
+                if nombre in ("--field", "--raw-field"):
+                    campos.append((nombre == "--field", valor))
+                else:
+                    opciones[nombre] = valor
+            indice += 1
+        if ruta is None or not (campos or "--input" in opciones):
+            return
+        propio = entorno.copia()
+        propio.carpeta = gh.carpeta
+        if "--method" in opciones:
+            metodo = self.expandir(opciones["--method"], propio)
+            if metodo is not None and metodo.upper() in ("GET", "HEAD"):
+                return
+        trozos = [self.expandir(Palabra([parte]), propio) for parte in ruta.partes]
+        destino = "".join(DESCONOCIDO if trozo is None else trozo for trozo in trozos)
+        url = re.match(r"(?i)https?://([^/]*)/", destino)
+        if url:
+            destino = destino[url.end():]
+        destino = destino.lstrip("/").split("?")[0]
+        if url:
+            servidor = url.group(1).lower()
+        else:  # sin URL completa decide GH_HOST; None si no se puede saber
+            servidor = temporales.get("GH_HOST", entorno.variables.get("GH_HOST", os.environ.get("GH_HOST", "")))
+        otro_servidor = servidor is None or servidor.lower() not in (("api.github.com",) if url else ("", "github.com"))
+        if url and otro_servidor:  # en GitHub Enterprise la API cuelga de /api
+            destino = re.sub(r"^api/(?:v3/|(?=graphql$))", "", destino)
+        leidos = []  # (clave o None, texto o None)
+        for es_campo, palabra in campos:
+            clave, igual, _ = palabra.prefijo().partition("=")
+            if not igual:
+                leidos.append((None, None))
+                continue
+            valor = palabra.tras(len(clave) + 1)
+            texto = self.campo_de_api(valor, orden, propio) if es_campo else self.expandir(valor, propio)
+            leidos.append((clave, texto))
+        if "--input" in opciones:
+            leidos.append((None, self.contenido(opciones["--input"], orden, propio)))
+        encaja = GH_API_TEXTO.match(destino)
+        if destino == "graphql":
+            # Sin clave conocida, el dato puede ser la propia consulta.
+            consultas = [texto for clave, texto in leidos if clave in ("query", None)]
+            if all(texto is not None and not re.search(r"\bmutation\b", texto) for texto in consultas):
+                return
+            gh.repo_desconocido = True
+        elif encaja:
+            duenyo, nombre = encaja.groups()
+            if (duenyo, nombre) == ("{owner}", "{repo}"):
+                self.repo_por_entorno(gh, entorno, temporales)
+            elif any(marca in duenyo + nombre for marca in (DESCONOCIDO, "{")):
+                gh.repo_desconocido = True
+            else:
+                gh.repo = duenyo + "/" + nombre
+        else:
+            primero = destino.split("/")[0]
+            if DESCONOCIDO not in destino or (primero != "repos" and DESCONOCIDO not in primero) \
+                    or GH_API_OTRO.match(destino):
+                return
+            gh.repo_desconocido = gh.ilegible = True  # puede ser un issue o un PR de cualquier repo
+        if "--hostname" in opciones or otro_servidor:
+            gh.repo_desconocido = True
+        gh.api = True
+        gh.textos.extend(texto for _, texto in leidos if texto is not None)
+        gh.ilegible = gh.ilegible or any(texto is None for _, texto in leidos)
         self.gh.append(gh)
 
 
