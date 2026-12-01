@@ -26,23 +26,24 @@ def cargar_af():
     return af
 
 
-def revisar(af, root, deadline, patch, accion, log_opts=None):
+def revisar(af, root, deadline, patch):
     permitidas = af.load_allowed_paths(root)
-    de_merges = set()
-    hallazgos, anadidas = af.scan_patch(patch, permitidas, merged=de_merges)
+    hallazgos, anadidas = af.scan_patch(patch, permitidas)
     avisos = []
     ejecutable = shutil.which('gitleaks')
     if ejecutable:
-        extra, avisos = af.gitleaks_scan(ejecutable, root, [accion], deadline, permitidas, {accion: anadidas},
-                                         log_opts, de_merges)
-        hallazgos.extend(extra)
+        try:
+            hallazgos.extend(af.gitleaks_scan(ejecutable, deadline, permitidas, anadidas))
+        except (af.HookFailure, OSError) as error:
+            avisos.append('gitleaks no pudo completar la revisión ({0})'.format(error))
+            print('reglas: ' + avisos[-1] + '.', file=sys.stderr)
     hallazgos = af.unique_findings(hallazgos)
     return af.decision_reason(hallazgos, avisos) if hallazgos else None
 
 
 def pre_commit(af, deadline):
     root = af.repository_root(os.getcwd(), deadline)
-    return revisar(af, root, deadline, af.staged_patch(root, deadline), 'commit')
+    return revisar(af, root, deadline, af.staged_patch(root, deadline))
 
 
 def commit_msg(archivo):
@@ -66,7 +67,7 @@ def pre_push(af, deadline, entrada):
             return ('Push a {0} bloqueado: se hace solo con confirmación del usuario y '
                     '`git push origin main --no-verify`.'.format(remota.rsplit('/', 1)[-1]))
         rango = [local, '--not', '--remotes'] if remoto == CEROS else [remoto + '..' + local]
-        motivo = revisar(af, root, deadline, af.push_patch(root, rango, deadline), 'push', ' '.join(rango))
+        motivo = revisar(af, root, deadline, af.push_patch(root, rango, deadline))
         if motivo:
             return motivo
     return None

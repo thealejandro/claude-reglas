@@ -25,12 +25,19 @@ ABREN_BLOQUE = {"if", "while", "until", "for", "select", "case"}
 CIERRAN_BLOQUE = {"fi", "done", "esac"}
 FIN_DE_CASO = (";;", ";&", ";;&")
 EN_CADENA = ("&&",) + TUBERIA
+Y_O = ("&&", "||") + TUBERIA
+# Palabras tras las que empieza una orden dentro de un grupo o bloque.
+ABREN_GRUPO = {"{", "if", "then", "else", "elif", "while", "until", "do"}
 FUNCION = "función"  # marca en el guion: lo que sigue es el cuerpo de una función
 VARIABLE_CON_DEFECTO = re.compile(r"^([A-Za-z_]\w*)(:?)-(.*)$", re.DOTALL)
 LLAVES = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
 ENVOLTORIOS = {"command", "builtin", "exec", "nohup", "env", "sudo", "doas", "nice", "ionice", "time",
                "timeout", "stdbuf", "setsid", "xargs", "chronic", "unbuffer"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+# Configuración que, cambiada por el propio comando, decide qué filtros pasa git a un fichero.
+CLAVES_DE_FILTROS = ("filter.", "lfs.", "include", "core.attributesfile", "attr.")
+VARIABLES_DE_CONFIGURACION = ("HOME", "XDG_CONFIG_HOME")
+ENTORNO_CAMBIADO = "-entorno"  # `env -i`, `sudo`...: no es un nombre de variable posible
 ENTRADA_ESTANDAR = ("-", "/dev/stdin", "/dev/fd/0")
 GH_VERBOS = {"create", "new", "comment", "edit", "review"}
 # Opciones cortas de gh que llevan valor: de ellas depende dónde acaba un grupo como -abc.
@@ -116,6 +123,7 @@ class Orden:
         self.antes = anterior
         self.despues = ""
         self.previa = None  # orden que alimenta su entrada por una tubería
+        self.inicio_de_grupo = False  # su orden abre un grupo: el operador de antes es del grupo, no suyo
 
 
 class Lector:
@@ -470,6 +478,7 @@ class Git:
         self.carpeta = carpeta        # None: no se puede saber
         self.argumentos = argumentos  # [(Palabra, texto o None)]
         self.variables = variables    # GIT_DIR y GIT_WORK_TREE
+        self.config_propia = False    # el comando cambia la configuración de filtros o atributos, o dónde está
         self.repo_nuevo = repo_nuevo  # el comando crea o clona un repo antes
         self.alternativas = list(alternativas)  # otras carpetas en las que también puede actuar
         self.escritos = escritos or {}  # ficheros que el comando escribe antes: ruta -> contenido o None
@@ -492,6 +501,11 @@ def tiene_llaves(palabra):
     return bool(LLAVES.search("".join(p.texto for p in palabra.partes if p.tipo == "lit" and not p.citada)))
 
 
+def config_de_filtros_por_variable(nombre):
+    return nombre == ENTORNO_CAMBIADO or nombre in VARIABLES_DE_CONFIGURACION or nombre.startswith(
+        ("GIT_CONFIG", "GIT_ATTR"))
+
+
 def unir(carpeta, ruta):
     if ruta is None:
         return None
@@ -500,6 +514,129 @@ def unir(carpeta, ruta):
     if carpeta is None:
         return None
     return os.path.join(carpeta, ruta) if ruta else carpeta
+
+
+class Grupo:
+    """`( )`, `{ }` o bloque (if, while, for, case...) del guion: dónde empieza y acaba y sus operadores."""
+
+    def __init__(self, tipo, inicio, antes, funcion=False):
+        self.tipo = tipo
+        self.inicio = inicio
+        self.antes = antes
+        self.funcion = funcion  # cuerpo de una función: no se ejecuta donde se define
+        self.fin = None
+        self.despues = ""
+
+
+def grupos_del_guion(guion):
+    """Grupos completos del guion y {índice: grupo más externo que acaba ahí}; marca las órdenes que abren uno."""
+    abiertos = []
+    grupos = []
+    acaban = {}
+    funcion = False
+    tras_parentesis = False
+    for indice, elemento in enumerate(guion):
+        if elemento == "(":
+            abiertos.append(Grupo("(", indice, ""))
+            tras_parentesis = True
+            continue
+        if elemento == ")":
+            while abiertos:
+                grupo = abiertos.pop()
+                if grupo.tipo == "(":
+                    siguiente = guion[indice + 1] if indice + 1 < len(guion) else None
+                    grupo.fin = indice
+                    grupo.despues = siguiente.antes if isinstance(siguiente, Orden) else ""
+                    grupos.append(grupo)
+                    acaban[indice] = grupo
+                    break
+            tras_parentesis = False
+            continue
+        if elemento == FUNCION:
+            funcion = True
+            continue
+        orden = elemento
+        antes = orden.antes
+        if tras_parentesis:
+            # Lo que precede al `(` queda en la primera orden de dentro.
+            abiertos[-1].antes = orden.antes
+            orden.inicio_de_grupo = True
+            antes = ""
+            tras_parentesis = False
+        palabras = orden.palabras
+        posicion = 0
+        while posicion < len(palabras) and palabras[posicion].es_literal():
+            texto = palabras[posicion].visible()
+            if texto == "function":
+                funcion = True
+                posicion += 2  # y su nombre
+                continue
+            if texto in ABREN_GRUPO:
+                orden.inicio_de_grupo = True
+            if texto == "{" or texto in ABREN_BLOQUE:
+                abiertos.append(Grupo(texto, indice, antes if posicion == 0 else "", funcion and texto == "{"))
+                if texto == "{":
+                    funcion = False
+            elif texto == "}" or texto in CIERRAN_BLOQUE:
+                if abiertos and abiertos[-1].tipo != "(":
+                    grupo = abiertos.pop()
+                    grupo.fin = indice
+                    grupo.despues = orden.despues if posicion == len(palabras) - 1 else ""
+                    grupos.append(grupo)
+                    acaban[indice] = grupo
+            elif texto not in RESERVADAS:
+                break
+            if texto in ("for", "select", "case"):
+                break
+            posicion += 1
+    return grupos, acaban
+
+
+def grupos_en_subshell(guion):
+    """Lo que bash ejecuta en un subshell sin `( )`: un grupo o bloque en una tubería y una lista `&&`/`||`
+    en segundo plano (entera: un `cd` suyo vale dentro de ella, pero no fuera). Devuelve
+    ({índice: subshells que empiezan ahí}, {índice: subshells que acaban ahí})."""
+    grupos, acaban = grupos_del_guion(guion)
+    tramos = []  # (inicio, fin) de cada subshell
+    marcados = []
+
+    def marcar(grupo):
+        if grupo.tipo != "(" and not grupo.funcion and all(grupo is not otro for otro in marcados):
+            marcados.append(grupo)
+            tramos.append((grupo.inicio, grupo.fin))
+
+    def lista_en_segundo_plano(inicio, antes, fin):
+        # Hacia atrás por la lista `a && b | c &`: todo va en el mismo subshell.
+        while antes in Y_O and inicio > 0:
+            previo = guion[inicio - 1]
+            grupo = acaban.get(inicio - 1)
+            if grupo is not None:
+                inicio, antes = grupo.inicio, grupo.antes
+            elif isinstance(previo, Orden):
+                inicio, antes = inicio - 1, previo.antes
+                if previo.inicio_de_grupo:
+                    break
+            else:
+                break
+        tramos.append((inicio, fin))
+
+    for grupo in grupos:
+        if grupo.antes in TUBERIA or grupo.despues in TUBERIA + ("&",):
+            marcar(grupo)
+        if grupo.despues == "&":
+            lista_en_segundo_plano(grupo.inicio, grupo.antes, grupo.fin)
+    for indice, orden in enumerate(guion):
+        if isinstance(orden, Orden) and orden.despues == "&" and indice not in acaban:
+            if orden.inicio_de_grupo:
+                tramos.append((indice, indice))
+            else:
+                lista_en_segundo_plano(indice, orden.antes, indice)
+    entran = {}
+    salen = {}
+    for inicio, fin in tramos:
+        entran[inicio] = entran.get(inicio, 0) + 1
+        salen[fin] = salen.get(fin, 0) + 1
+    return entran, salen
 
 
 class Analisis:
@@ -694,15 +831,25 @@ class Analisis:
         if nivel > MAX_NIVEL:
             raise ErrorLectura("demasiado anidado")
         pila = []
-        for orden in guion:
+
+        def entrar():
+            pila.append((entorno.carpeta, dict(entorno.variables), list(entorno.pila),
+                         list(entorno.dudosas), list(entorno.pendientes)))
+
+        def salir():
+            if pila:
+                (entorno.carpeta, entorno.variables, entorno.pila,
+                 entorno.dudosas, entorno.pendientes) = pila.pop()
+
+        entran, salen = grupos_en_subshell(guion)
+        for indice, orden in enumerate(guion):
+            for _ in range(entran.get(indice, 0)):
+                entrar()
             if orden == "(":
-                pila.append((entorno.carpeta, dict(entorno.variables), list(entorno.pila),
-                             list(entorno.dudosas), list(entorno.pendientes)))
+                entrar()
                 entorno.funcion = False
             elif orden == ")":
-                if pila:
-                    (entorno.carpeta, entorno.variables, entorno.pila,
-                     entorno.dudosas, entorno.pendientes) = pila.pop()
+                salir()
             elif orden == FUNCION:
                 entorno.funcion = True
             else:
@@ -710,6 +857,8 @@ class Analisis:
                 self.sustituciones(orden, entorno, nivel)
                 self.ejecutar(orden, entorno, nivel)
                 self.escrituras(orden, entorno)
+            for _ in range(salen.get(indice, 0)):
+                salir()
 
     def bloques(self, orden, entorno):
         """Sigue las cadenas `&&` y los bloques para saber qué `cd` han ocurrido seguro."""
@@ -793,7 +942,9 @@ class Analisis:
 
     def cambiar_carpeta(self, nombre, argumentos, orden, entorno):
         # En una tubería o en segundo plano el cambio no sale de su subshell; tras `||` es el caso de error.
-        if orden.antes in TUBERIA + ("||",) or orden.despues in TUBERIA + ("&",):
+        # Si la orden abre un grupo, el operador de delante es del grupo (que, si hace falta, ya va en subshell).
+        antes = "" if orden.inicio_de_grupo else orden.antes
+        if antes in TUBERIA + ("||",) or orden.despues in TUBERIA + ("&",):
             return
         textos = [self.expandir(palabra, entorno) for palabra in argumentos]
         while textos and textos[0] in ("-L", "-P", "-e", "-@", "--", "-n"):
@@ -821,9 +972,9 @@ class Analisis:
         entorno.carpeta = nuevas[0]
         entorno.dudosas = []
         entorno.posibles(nuevas[1:])
-        if orden.antes == "&&" or entorno.bloque:
+        if antes == "&&" or entorno.bloque:
             if len(entorno.pendientes) < MAX_PENDIENTES:
-                entorno.pendientes.append((orden.antes == "&&", entorno.bloque, anteriores))
+                entorno.pendientes.append((antes == "&&", entorno.bloque, anteriores))
             else:
                 entorno.posibles(anteriores)
 
@@ -851,6 +1002,10 @@ class Analisis:
                             p.visible().startswith(("-C", "-D", "--chdir")) for p in saltadas):
                         carpeta = None
                         alternativas = []
+                    # `env -i`/`-u` y `sudo` pueden cambiar HOME y con ella la configuración del usuario.
+                    if nombre in ("sudo", "doas") or nombre == "env" and any(
+                            p.visible().startswith("-") for p in saltadas):
+                        temporales[ENTORNO_CAMBIADO] = None
                     resto = palabras[indice:]
                     if nombre == "xargs" and os.path.basename(resto[0].visible()) == "git":
                         resto = resto + [Palabra([Parte("xargs")])]  # argumentos que llegan por la entrada
@@ -916,6 +1071,11 @@ class Analisis:
         for nombre in ("GIT_DIR", "GIT_WORK_TREE"):
             if nombre in temporales or nombre in entorno.variables:
                 variables[nombre] = temporales.get(nombre, entorno.variables.get(nombre))
+        config_propia = any(config_de_filtros_por_variable(nombre) for nombre in [*temporales, *entorno.variables])
+
+        def toca_filtros(clave):
+            return clave is None or clave.partition("=")[0].lower().startswith(CLAVES_DE_FILTROS)
+
         indice = 0
         while indice < len(argumentos):
             palabra = argumentos[indice]
@@ -931,8 +1091,15 @@ class Analisis:
             elif opcion in ("--git-dir", "--work-tree"):
                 variables["GIT_DIR" if opcion == "--git-dir" else "GIT_WORK_TREE"] = valor
                 indice += 1
-            elif opcion in ("-c", "--namespace", "--config-env"):
+            elif opcion in ("-c", "--config-env"):
+                config_propia = config_propia or toca_filtros(valor)
                 indice += 1
+            elif opcion in ("--namespace", "--attr-source"):
+                config_propia = config_propia or opcion == "--attr-source"
+                indice += 1
+            elif opcion.startswith(("--config-env=", "--attr-source=")):
+                config_propia = config_propia or opcion.startswith("--attr-source=") or toca_filtros(
+                    self.expandir(palabra.tras(len("--config-env=")), entorno))
             else:
                 for larga, nombre in (("--git-dir=", "GIT_DIR"), ("--work-tree=", "GIT_WORK_TREE")):
                     if opcion.startswith(larga):
@@ -952,8 +1119,10 @@ class Analisis:
         resto = [(p, None if tiene_llaves(p) else self.expandir(p, entorno)) for p in argumentos[indice + 1:]]
         if variables:
             alternativas = []
-        self.git.append(Git(suborden, carpeta, resto, variables, entorno.comun["repo_nuevo"], not indice,
-                            alternativas, dict(entorno.comun["ficheros"])))
+        llamada = Git(suborden, carpeta, resto, variables, entorno.comun["repo_nuevo"], not indice,
+                      alternativas, dict(entorno.comun["ficheros"]))
+        llamada.config_propia = config_propia
+        self.git.append(llamada)
 
     def contenido(self, palabra, orden, entorno):
         """Lo que gh leerá del fichero (o de la entrada estándar) que nombra `palabra`; None si no se sabe."""

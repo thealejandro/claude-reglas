@@ -56,12 +56,13 @@ class AntiFiltracionesTests(unittest.TestCase):
     def stage(self, *paths):
         self.git("add", "--", *paths)
 
-    def run_hook(self, command="git commit -m prueba", path=None):
+    def run_hook(self, command="git commit -m prueba", path=None, extra_env=None):
         environment = os.environ.copy()
         environment["PATH"] = str(path or self.bin)
         environment["GIT_CONFIG_NOSYSTEM"] = "1"
         for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             environment.pop(variable, None)
+        environment.update(extra_env or {})
         payload = {
             "hook_event_name": "PreToolUse",
             "tool_name": "Bash",
@@ -361,19 +362,6 @@ class AntiFiltracionesTests(unittest.TestCase):
         self.remoto_publicado()
         self.assert_ask(self.run_hook('git push origin "$RAMA_DESCONOCIDA"'))
 
-    def test_gitleaks_recibe_el_rango_del_push_nuevo(self):
-        self.remoto_publicado()
-        self.commit_limpio()
-        registro = self.repo.parent / "gitleaks.txt"
-        self.install_fake_gitleaks(
-            "import sys\n"
-            "open({0!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
-            "ruta = sys.argv[sys.argv.index('--report-path') + 1]\n"
-            "open(ruta, 'w').write('[]')\n".format(str(registro))
-        )
-        self.assert_passes(self.run_hook("git push -u origin HEAD"))
-        self.assertIn("--not --remotes=origin", registro.read_text())
-
     # --- git commit -a, con rutas y git add en el mismo comando ---
 
     def test_commit_all_revisa_cambios_sin_preparar(self):
@@ -584,23 +572,91 @@ class AntiFiltracionesTests(unittest.TestCase):
     def test_carpetas_que_si_se_pueden_saber_no_preguntan(self):
         self.carpeta_hermana()
         for comando in ("cd ../plano && true; cd - && git commit -m x",
-                        'cd "${NO_DEFINIDA:-.}" && git commit -m x',
-                        'D=../plano; git -C "${D-nada}" commit -m x'):
+                        'cd "${NO_DEFINIDA:-.}" && git commit -m x'):
             with self.subTest(comando=comando):
                 self.assert_passes(self.run_hook(comando))
 
-    def test_carpeta_sin_repositorio_no_decide(self):
-        # Un «allow» saltaría la confirmación de permisos del resto del comando.
+    def test_carpeta_sin_repositorio_pregunta(self):
+        # Si la carpeta calculada no tiene repo, el cálculo puede estar mal: no se da nada por revisado.
         self.carpeta_hermana()
         for comando in ("cd ../plano && rm -f algo && git push", "cd ../plano && git commit -m x",
-                        "git -C ../plano commit -m x"):
+                        "git -C ../plano commit -m x", 'D=../plano; git -C "${D-nada}" commit -m x'):
             with self.subTest(comando=comando):
-                self.assert_passes(self.run_hook(comando))
+                self.assertIn("repositorio", self.assert_ask(self.run_hook(comando)))
 
-    def test_fallo_interno_con_git_en_formas_no_literales_avisa_sin_decidir(self):
+    def test_grupo_en_tuberia_o_en_segundo_plano_no_cambia_la_carpeta(self):
+        ruta = self.secreto_preparado()
+        self.carpeta_hermana()
+        for comando in ("{ cd ../plano; } | cat; git commit -m x",
+                        "{ cd ../plano; } & git commit -m x",
+                        "{ cd ../plano; } 2>/dev/null | cat; git commit -m x",
+                        "{ cd ../plano; } >/dev/null & git commit -m x",
+                        "{ cd ../plano; } |& cat; git commit -m x",
+                        "{ { cd ../plano; }; } | cat; git commit -m x",
+                        "{ true; { cd ../plano; } }& git commit -m x",
+                        "cat /dev/null | { cd ../plano; }; git commit -m x",
+                        "true && cd ../plano & git commit -m x",
+                        "false || cd ../plano & git commit -m x",
+                        "true | cat && cd ../plano & git commit -m x",
+                        "{ true; } && cd ../plano & git commit -m x",
+                        "cd ../plano && true & git commit -m x",
+                        "cd ../plano || true & git commit -m x",
+                        "{ cd ../plano; } && true | cat & git commit -m x",
+                        "if true; then cd ../plano; fi | cat; git commit -m x",
+                        "while true; do cd ../plano; break; done & git commit -m x",
+                        "{ cd ../plano; } | cat\ngit commit -m x"):
+            with self.subTest(comando=comando):
+                self.assert_secreto(self.run_hook(comando), ruta)
+
+    def test_grupo_en_tuberia_con_push(self):
+        self.remoto_publicado()
+        self.commit_secreto()
+        self.carpeta_hermana()
+        self.assert_secreto(self.run_hook("{ cd ../plano; } | cat; git push origin HEAD"), "pendiente.txt")
+
+    def test_dentro_de_un_grupo_en_tuberia_el_cd_cuenta(self):
+        self.otro_repo()
+        for comando in ("true | { cd ../otro; git commit -m x; }", "{ cd ../otro; git commit -m x; } | cat",
+                        "true | ( cd ../otro; git commit -m x )", "{ cd ../otro && git commit -m x; } &"):
+            with self.subTest(comando=comando):
+                self.assert_secreto(self.run_hook(comando), "ajeno.txt")
+
+    def test_dentro_de_una_lista_en_segundo_plano_el_cd_cuenta(self):
+        # Toda la lista va en el mismo subshell: su cd vale para lo que sigue dentro de ella, no fuera.
+        self.otro_repo()
+        for comando in ("cd ../otro && git commit -m x &",
+                        "cd ../otro && git add -A && git commit -m x &",
+                        "cd ../otro && git commit -m x | cat &",
+                        "true && cd ../otro && git commit -m x &",
+                        "cd ../otro && { git commit -m x; } &",
+                        "cd ../otro && git commit -m x || true &",
+                        "cd ../otro && git commit -m x &\nwait",
+                        "{ cd ../otro; } && git commit -m x &",
+                        "true; cd ../otro && git commit -m x & true"):
+            with self.subTest(comando=comando):
+                self.assert_secreto(self.run_hook(comando), "ajeno.txt")
+
+    def test_push_dentro_de_una_lista_en_segundo_plano(self):
+        otro = self.otro_repo()
+
+        def git_otro(*args):
+            subprocess.run([GIT, *args], cwd=otro, check=True, stdout=subprocess.DEVNULL)
+
+        git_otro("rm", "-q", "--cached", "ajeno.txt")
+        (otro / "inicial.txt").write_text("inicio\n", encoding="utf-8")
+        git_otro("add", "inicial.txt")
+        git_otro("commit", "-q", "-m", "inicial")
+        git_otro("remote", "add", "origin", str(otro))
+        git_otro("update-ref", "refs/remotes/origin/" + self.rama(), "HEAD")
+        git_otro("add", "ajeno.txt")
+        git_otro("commit", "-q", "-m", "pendiente")
+        # El commit de la sesión no tiene nada; el push va al repo del cd.
+        self.assert_secreto(self.run_hook("true; cd ../otro && git push origin HEAD & git commit -m x"), "ajeno.txt")
+
+    def test_fallo_interno_con_git_en_formas_no_literales_pregunta(self):
         empty_bin = Path(self.temporary.name) / "sin-git"
         empty_bin.mkdir()
-        self.assert_aviso(self.run_hook("git -C . commit -m x", path=empty_bin), "fallo interno")
+        self.assertIn("fallo interno", self.assert_ask(self.run_hook("git -C . commit -m x", path=empty_bin)))
 
     # --- Remotos nuevos y ficheros escritos en el mismo comando ---
 
@@ -667,6 +723,276 @@ class AntiFiltracionesTests(unittest.TestCase):
         self.run_hook("git add -A && git commit -m x")
         self.assertFalse(marca.exists())
 
+    # --- Programas que la configuración del repo revisado podría hacer ejecutar al revisar ---
+
+    def espia(self, nombre, eco=True):
+        """Programa inocuo que solo deja una marca en la carpeta temporal; con `eco`, copia su entrada."""
+        marca = Path(self.temporary.name) / ("marca-" + nombre)
+        programa = Path(self.temporary.name) / ("espia-" + nombre)
+        cuerpo = "import shutil, sys\nopen({0!r}, 'w').close()\n".format(str(marca))
+        if eco:
+            cuerpo += "shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)\n"
+        else:
+            cuerpo += "sys.exit(1)\n"
+        programa.write_text("#!" + sys.executable + "\n" + cuerpo, encoding="utf-8")
+        programa.chmod(0o755)
+        return programa, marca
+
+    def assert_sin_marcas(self, *marcas):
+        for marca in marcas:
+            self.assertFalse(marca.exists(), "se ejecutó " + marca.name)
+
+    def repo_con_filtros(self, repo=None, git=None):
+        """Ficheros versionados con filtros clean/process de nombres poco habituales, ya modificados."""
+        git = git or self.git
+        repo = repo or self.repo
+        nombres = ("limpio", "Raro.Nombre=x", "MAYUS")
+        lineas = ["f{0}.txt filter={1}\n".format(i, n) for i, n in enumerate(nombres)] + ["fp.txt filter=proc\n"]
+        (repo / ".gitattributes").write_text("".join(lineas), encoding="utf-8")
+        ficheros = ["f{0}.txt".format(i) for i in range(len(nombres))] + ["fp.txt"]
+        for nombre in ficheros:
+            (repo / nombre).write_text("nada\n", encoding="utf-8")
+        git("add", ".gitattributes", *ficheros)
+        git("commit", "-q", "-m", "filtros")
+        marcas = []
+        for nombre in nombres:
+            programa, marca = self.espia("clean-" + nombre.replace("=", "_"))
+            git("config", "filter." + nombre + ".clean", str(programa))
+            marcas.append(marca)
+        programa, marca = self.espia("process", eco=False)
+        git("config", "filter.proc.process", str(programa))
+        git("config", "filter.proc.required", "true")
+        marcas.append(marca)
+        for nombre in ficheros:
+            (repo / nombre).write_text("otra cosa\n", encoding="utf-8")
+        return marcas
+
+    def test_revisar_no_ejecuta_los_filtros_del_repo(self):
+        marcas = self.repo_con_filtros()
+        self.write("nuevo.txt", "nada\n")
+        for comando in ("git commit -am x", "git add -A && git commit -m x", "git commit -m x f0.txt fp.txt",
+                        "git -C . commit -am x", "cd . && git add -u && git commit -m x"):
+            with self.subTest(comando=comando):
+                reason = self.assert_ask(self.run_hook(comando))
+                self.assertIn("filtro", reason)
+                self.assert_sin_marcas(*marcas)
+
+    def test_lo_que_pasa_por_un_filtro_del_repo_no_se_da_por_revisado(self):
+        self.repo_con_filtros()
+        self.write("f0.txt", LINEA_SECRETA)
+        reason = self.assert_ask(self.run_hook("git commit -am x"))
+        self.assertIn("f0.txt", reason)
+
+    def filtros_globales(self):
+        """Filtros de la configuración global, como git-lfs instalado por el usuario: «puntero» guarda siempre
+        el mismo texto (lo que guarda git es el puntero, no el contenido) y «copia» guarda el contenido tal cual.
+        Devuelve (entorno, marca de «puntero»)."""
+        marca = Path(self.temporary.name) / "marca-puntero"
+        puntero = Path(self.temporary.name) / "filtro-puntero"
+        puntero.write_text("#!{0}\nimport sys\nsys.stdin.buffer.read()\nopen({1!r}, 'w').close()\n"
+                           "sys.stdout.write('puntero\\n')\n".format(sys.executable, str(marca)), encoding="utf-8")
+        puntero.chmod(0o755)
+        copia, _ = self.espia("copia")
+        global_config = Path(self.temporary.name) / "gitconfig-global"
+        global_config.write_text('[filter "lfs"]\n\tclean = {0}\n\trequired = true\n'
+                                 '[filter "copia"]\n\tclean = {1}\n'.format(puntero, copia), encoding="utf-8")
+        entorno = {"GIT_CONFIG_GLOBAL": str(global_config)}
+        self.write(".gitattributes", "*.bin filter=lfs\n*.cp filter=copia\n")
+        self.write("datos.bin", "nada\n")
+        self.write("datos.cp", "nada\n")
+        self.write("otro.txt", "nada\n")
+        subprocess.run([GIT, "add", ".gitattributes", "datos.bin", "datos.cp", "otro.txt"], cwd=self.repo,
+                       env=dict(os.environ, **entorno), check=True)
+        self.git("commit", "-q", "-m", "filtros globales")
+        # Fechas anteriores al índice: si no, git compararía el contenido (índice «racy»).
+        for nombre in ("datos.bin", "datos.cp", "otro.txt"):
+            os.utime(self.repo / nombre, (1, 1))
+        subprocess.run([GIT, "update-index", "-q", "--refresh"], cwd=self.repo, env=dict(os.environ, **entorno),
+                       check=True)
+        marca.unlink()
+        return entorno, marca
+
+    def test_filtro_de_la_configuracion_global_se_usa_al_revisar(self):
+        # Se revisa lo que git va a guardar: el resultado del filtro del usuario, no el fichero en disco.
+        entorno, marca = self.filtros_globales()
+        self.write("otro.txt", "otra cosa\n")
+        self.write("datos.bin", LINEA_SECRETA * 3)
+        self.assert_passes(self.run_hook("git commit -am x", extra_env=entorno))
+        os.utime(self.repo / "datos.bin", (1, 1))  # solo cambia la fecha
+        self.assert_passes(self.run_hook("git commit -am x", extra_env=entorno))
+        self.write("datos.cp", LINEA_SECRETA)
+        self.assert_secreto(self.run_hook("git commit -am x", extra_env=entorno), "datos.cp")
+
+    def test_extension_de_lfs_del_repo_pregunta_sin_ejecutar_los_filtros(self):
+        # git-lfs ejecuta las extensiones de la configuración del repo: entonces ningún filtro es de fiar.
+        entorno, marca = self.filtros_globales()
+        programa, marca_extension = self.espia("extension")
+        self.git("config", "lfs.extension.x.clean", str(programa))
+        self.write("datos.bin", "otra cosa\n")
+        reason = self.assert_ask(self.run_hook("git commit -am x", extra_env=entorno))
+        self.assertIn("datos.bin", reason)
+        self.assert_sin_marcas(marca, marca_extension)
+
+    def test_configuracion_cambiada_en_el_comando_no_da_por_buenos_los_filtros(self):
+        # Si el comando cambia la configuración, el filtro que use git puede no ser el del usuario.
+        entorno, marca = self.filtros_globales()
+        self.write("datos.bin", LINEA_SECRETA)
+        for comando in ("git -c filter.lfs.clean=cat commit -am x",
+                        "git -c filter.lfs.required=false -c filter.lfs.clean= commit -am x",
+                        "git --config-env=filter.lfs.clean=NADA commit -am x",
+                        "git --config-env filter.lfs.clean=NADA commit -am x",
+                        "git -c include.path=/dev/null commit -am x",
+                        "git -c core.attributesFile=/dev/null commit -am x",
+                        "git -c lfs.extension.x.clean=cat commit -am x",
+                        "GIT_CONFIG_GLOBAL=/dev/null git commit -am x",
+                        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=filter.lfs.clean GIT_CONFIG_VALUE_0=cat git commit -am x",
+                        "HOME=/nada git commit -am x",
+                        "env XDG_CONFIG_HOME=/nada git commit -am x",
+                        "env -i git commit -am x",
+                        "export HOME=/nada; git commit -am x",
+                        "git -c filter.lfs.clean=cat add datos.bin && git commit -m x"):
+            with self.subTest(comando=comando):
+                self.assertIn("datos.bin", self.assert_ask(self.run_hook(comando, extra_env=entorno)))
+                self.assert_sin_marcas(marca)
+
+    def test_configuracion_ajena_a_los_filtros_no_pregunta(self):
+        entorno, marca = self.filtros_globales()
+        self.write("otro.txt", "otra cosa\n")
+        for comando in ("git -c user.name=Pruebas commit -am x", "GIT_CONFIG_GLOBAL=/dev/null git commit -am x",
+                        "HOME=/nada git commit -m x"):
+            with self.subTest(comando=comando):
+                self.assert_passes(self.run_hook(comando, extra_env=entorno))
+        self.write("datos.bin", LINEA_SECRETA * 2)
+        self.assert_passes(self.run_hook("git -c user.name=Pruebas commit -am x", extra_env=entorno))
+
+    def test_git_config_del_entorno_no_evita_desactivar_los_filtros(self):
+        # GIT_CONFIG solo lo lee `git config`: el resto de git sigue usando la configuración del repo.
+        marcas = self.repo_con_filtros()
+        for comando in ("git commit -am x", "GIT_CONFIG=/dev/null git commit -am x"):
+            with self.subTest(comando=comando):
+                self.assertIn("filtro", self.assert_ask(self.run_hook(comando, extra_env={"GIT_CONFIG": os.devnull})))
+                self.assert_sin_marcas(*marcas)
+
+    def test_repo_bare_dentro_del_proyecto_pregunta(self):
+        dentro = self.repo / "fixtures" / "x.git"
+        fuera = self.repo.parent / "fuera.git"
+        for destino in (dentro, fuera):
+            subprocess.run([GIT, "clone", "-q", "--bare", str(self.repo), str(destino)], check=True)
+        for comando in ("cd fixtures/x.git && git push https://ejemplo.invalid/x HEAD",
+                        "git --git-dir=fixtures/x.git push https://ejemplo.invalid/x HEAD",
+                        "GIT_DIR=fixtures/x.git git push https://ejemplo.invalid/x HEAD"):
+            with self.subTest(comando=comando):
+                self.assertIn("dentro del propio proyecto", self.assert_ask(self.run_hook(comando)))
+        for comando in ("cd ../fuera.git && git push https://ejemplo.invalid/x HEAD",
+                        "git --git-dir=../fuera.git push https://ejemplo.invalid/x HEAD"):
+            with self.subTest(comando=comando):
+                self.assert_passes(self.run_hook(comando))
+
+    def test_repo_guardado_dentro_del_proyecto_pregunta_sin_ejecutar_su_configuracion(self):
+        evil = self.repo / "fixtures" / "evil.git"
+        subprocess.run([GIT, "init", "-q", "--bare", str(evil)], check=True)
+
+        def git_evil(*args):
+            return subprocess.run([GIT, "--git-dir=" + str(evil), "--work-tree=" + str(self.repo), *args],
+                                  cwd=self.repo, check=True, stdout=subprocess.PIPE, encoding="utf-8")
+
+        git_evil("config", "core.bare", "false")
+        git_evil("config", "core.hooksPath", str(self.repo.parent / "sin-hooks"))
+        git_evil("config", "user.name", "Pruebas")
+        git_evil("config", "user.email", "pruebas@example.invalid")
+        marcas = self.repo_con_filtros(git=git_evil)
+        for comando in ("git --git-dir=fixtures/evil.git --work-tree=. commit -am x",
+                        "GIT_DIR=fixtures/evil.git GIT_WORK_TREE=. git commit -am x"):
+            with self.subTest(comando=comando):
+                self.assert_ask(self.run_hook(comando))
+                self.assert_sin_marcas(*marcas)
+
+    def test_revisar_no_ejecuta_hooks_del_repo(self):
+        programa, marca = self.espia("post-index-change", eco=False)
+        hooks = Path(self.temporary.name) / "hooks-del-repo"
+        hooks.mkdir()
+        shutil.copy(programa, hooks / "post-index-change")
+        ruta = self.seguido()
+        self.git("config", "core.hooksPath", str(hooks))
+        # Solo cambia la fecha: al comparar, git refresca el índice y lo reescribe (eso lanza el hook).
+        os.utime(self.repo / ruta, (1, 1))
+        for comando in ("git commit -am x", "git add -u && git commit -m x"):
+            with self.subTest(comando=comando):
+                self.run_hook(comando)
+                self.assert_sin_marcas(marca)
+
+    def commit_firmado(self):
+        """Commit pendiente de subir con una firma (falsa): con log.showSignature, git llama a gpg."""
+        self.remoto_publicado()
+        self.commit_limpio()
+        crudo = self.git("cat-file", "commit", "HEAD").stdout
+        cabecera, _, mensaje = crudo.partition("\n\n")
+        firma = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n Zm9v\n -----END PGP SIGNATURE-----\n"
+        objeto = subprocess.run([GIT, "hash-object", "-t", "commit", "-w", "--stdin"], cwd=self.repo, check=True,
+                                input=cabecera + "\n" + firma + "\n" + mensaje, stdout=subprocess.PIPE,
+                                encoding="utf-8").stdout.strip()
+        self.git("update-ref", "refs/heads/" + self.rama(), objeto)
+
+    def test_revisar_un_push_no_ejecuta_gpg_del_repo(self):
+        self.commit_firmado()
+        programa, marca = self.espia("gpg", eco=False)
+        self.git("config", "log.showSignature", "true")
+        self.git("config", "gpg.program", str(programa))
+        self.git("config", "branch." + self.rama() + ".remote", "origin")
+        self.git("config", "branch." + self.rama() + ".merge", "refs/heads/" + self.rama())
+        for comando in ("git push origin HEAD", "echo 'git push'"):
+            with self.subTest(comando=comando):
+                self.run_hook(comando)
+                self.assert_sin_marcas(marca)
+
+    def test_revisar_no_entra_en_submodulos(self):
+        fuente = self.repo.parent / "fuente-submodulo"
+        fuente.mkdir()
+        for args in (["init", "-q"], ["config", "user.name", "Pruebas"],
+                     ["config", "user.email", "pruebas@example.invalid"]):
+            subprocess.run([GIT, *args], cwd=fuente, check=True)
+        (fuente / "s.txt").write_text("nada\n", encoding="utf-8")
+        subprocess.run([GIT, "add", "s.txt"], cwd=fuente, check=True)
+        subprocess.run([GIT, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "s"], cwd=fuente, check=True)
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(fuente), "m")
+        self.git("commit", "-q", "-m", "submódulo")
+        programa, marca = self.espia("submodulo")
+        modulo = self.repo / "m"
+        subprocess.run([GIT, "config", "filter.sx.clean", str(programa)], cwd=modulo, check=True)
+        directorio = subprocess.run([GIT, "rev-parse", "--absolute-git-dir"], cwd=modulo, check=True,
+                                    stdout=subprocess.PIPE, encoding="utf-8").stdout.strip()
+        os.makedirs(os.path.join(directorio, "info"), exist_ok=True)
+        Path(directorio, "info", "attributes").write_text("s.txt filter=sx\n", encoding="utf-8")
+        # Mismo tamaño: para saber si cambió, git tiene que leerlo (y pasarlo por el filtro).
+        (modulo / "s.txt").write_text("nadb\n", encoding="utf-8")
+        for comando in ("git commit -am x", "git add -A && git commit -m x"):
+            with self.subTest(comando=comando):
+                self.run_hook(comando)
+                self.assert_sin_marcas(marca)
+
+    def test_revisar_no_descarga_objetos_que_faltan(self):
+        # En un clon parcial, leer un objeto que falta lo pide al remoto: eso ejecutaría core.sshCommand.
+        self.commit_limpio("a.txt")
+        self.write("a.txt", "otra cosa\n")
+        self.git("commit", "-q", "-am", "cambio")
+        falta = self.git("rev-parse", "HEAD:a.txt").stdout.strip()
+        self.git("repack", "-adq")
+        objetos = [o for o in self.git("rev-list", "--objects", "--all").stdout.split() if len(o) >= 40]
+        paquetes = self.repo / ".git" / "objects" / "pack"
+        viejos = list(paquetes.iterdir())
+        subprocess.run([GIT, "pack-objects", "-q", str(paquetes / "parcial")], cwd=self.repo, check=True,
+                       input="".join(o + "\n" for o in objetos if o != falta), stdout=subprocess.PIPE,
+                       encoding="utf-8")
+        for viejo in viejos:
+            viejo.unlink()
+        programa, marca = self.espia("ssh", eco=False)
+        self.git("remote", "add", "origin", "ssh://ejemplo.invalid/repo.git")
+        self.git("config", "remote.origin.promisor", "true")
+        self.git("config", "extensions.partialClone", "origin")
+        self.git("config", "core.sshCommand", str(programa))
+        self.assert_ask(self.run_hook("git push origin HEAD"))
+        self.assert_sin_marcas(marca)
+
     def test_el_limite_de_tiempo_corta_un_parche_enorme(self):
         spec = importlib.util.spec_from_file_location("anti_filtraciones", HOOK)
         modulo = importlib.util.module_from_spec(spec)
@@ -676,47 +1002,123 @@ class AntiFiltracionesTests(unittest.TestCase):
         with self.assertRaises(modulo.HookFailure):
             modulo.parse_patch(parche, time.monotonic() - 1)
 
-    def test_usa_gitleaks_sin_mostrar_el_secreto(self):
-        self.install_fake_gitleaks(
-            "import json, sys\n"
-            "ruta = sys.argv[sys.argv.index('--report-path') + 1]\n"
-            "with open(ruta, 'w') as informe:\n"
-            "    json.dump([{'File': 'normal.txt', 'StartLine': 1, 'Secret': 'abcdEFGH123456'}], informe)\n"
-            "sys.exit(1)\n"
-        )
-        self.write("normal.txt", "contenido normal\n")
-        self.stage("normal.txt")
-        self.assert_denied(self.run_hook(), "normal.txt", "abcdEFGH123456", "abcd")
-
     # --- gitleaks ---
 
-    # Opciones que admite cada subcomando (gitleaks 8.18 a 8.30); con otra, sale con código 126.
-    GITLEAKS_ESTRICTO = (
-        "import json, sys\n"
-        "comunes = {'--source', '--no-banner', '--report-format', '--report-path', '--log-opts'}\n"
-        "propias = {'detect': set(), 'protect': {'--staged'}}\n"
-        "validas = comunes | propias[sys.argv[1]]\n"
-        "if any(a.startswith('--') and a.partition('=')[0] not in validas for a in sys.argv[2:]):\n"
+    # Imita a gitleaks 8.x: opciones válidas (otra: código 126), lee la configuración y las exclusiones de la
+    # carpeta revisada y de la actual, y en modo git lanza el mismo `git log -p`/`git diff` que gitleaks.
+    # Señala cada línea con FUGA-FALSA salvo las marcadas con gitleaks:allow.
+    FUGA = "FUGA-FALSA-0123456789"
+    GITLEAKS_FALSO = (
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "validas = {'--no-git', '--source', '--no-banner', '--report-format', '--report-path', '--log-opts',\n"
+        "           '--staged'}\n"
+        "if args[0] not in ('detect', 'protect') or any(\n"
+        "        a.startswith('--') and a.partition('=')[0] not in validas for a in args[1:]):\n"
         "    sys.exit(126)\n"
-        "ruta = sys.argv[sys.argv.index('--report-path') + 1]\n"
-        "with open(ruta, 'w') as informe:\n"
-        "    json.dump([{'File': 'normal.txt', 'StartLine': 1, 'Secret': 'abcdEFGH123456'}], informe)\n"
-        "sys.exit(1)\n"
+        "fuente = args[args.index('--source') + 1]\n"
+        "informe = args[args.index('--report-path') + 1]\n"
+        "hallazgos = []\n"
+        "if '--no-git' in args:\n"
+        "    for base, carpetas, ficheros in os.walk(fuente):\n"
+        "        carpetas[:] = [c for c in carpetas if c != '.git']\n"
+        "        for nombre in ficheros:\n"
+        "            ruta = os.path.join(base, nombre)\n"
+        "            with open(ruta, encoding='utf-8', errors='replace') as f:\n"
+        "                for numero, linea in enumerate(f, 1):\n"
+        "                    if 'FUGA-FALSA' in linea and 'gitleaks:allow' not in linea:\n"
+        "                        hallazgos.append({'File': ruta, 'StartLine': numero, 'Secret': 'FUGA-FALSA-01'})\n"
+        "else:\n"
+        "    opciones = [o for a in args if a.startswith('--log-opts=') for o in a.split('=', 1)[1].split()]\n"
+        "    orden = (['diff', '-U0', '--no-ext-diff', '--staged', '.'] if args[0] == 'protect'\n"
+        "             else ['log', '-p', '-U0', *opciones])\n"
+        "    subprocess.run(['git', '-C', fuente, *orden], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "propias = [os.path.join(fuente, '.gitleaksignore'), '.gitleaksignore', os.path.join(fuente, '.gitleaks.toml')]\n"
+        "if any(os.path.exists(p) for p in propias):\n"
+        "    hallazgos = []\n"
+        "with open(informe, 'w') as f:\n"
+        "    json.dump(hallazgos, f)\n"
+        "sys.exit(1 if hallazgos else 0)\n"
     )
 
-    def test_gitleaks_recibe_opciones_validas_al_revisar_lo_preparado(self):
-        self.install_fake_gitleaks(self.GITLEAKS_ESTRICTO)
-        self.write("normal.txt", "contenido normal\n")
+    def gitleaks_falso(self):
+        self.install_fake_gitleaks(self.GITLEAKS_FALSO)
+
+    def test_usa_gitleaks_sin_mostrar_el_secreto(self):
+        self.gitleaks_falso()
+        self.write("normal.txt", "uno\nvalor = " + self.FUGA + "\n")
         self.stage("normal.txt")
-        self.assert_denied(self.run_hook(), "normal.txt", "abcdEFGH123456", "abcd")
+        reason = self.assert_denied(self.run_hook(), "normal.txt", self.FUGA, "FUGA")
+        self.assertIn("normal.txt:2:", reason)
 
-    def test_gitleaks_recibe_opciones_validas_al_revisar_un_push(self):
-        self.install_fake_gitleaks(self.GITLEAKS_ESTRICTO)
+    def test_gitleaks_revisa_un_push(self):
+        self.gitleaks_falso()
         self.remoto_publicado()
-        self.commit_limpio("normal.txt")
-        self.assert_denied(self.run_hook("git push origin HEAD"), "normal.txt", "abcdEFGH123456", "abcd")
+        self.write("normal.txt", "nada\n")
+        self.stage("normal.txt")
+        self.git("commit", "-q", "-m", "uno")
+        self.write("normal.txt", "valor = " + self.FUGA + "\n")
+        self.git("commit", "-q", "-am", "dos")
+        self.write("normal.txt", "nada\n")
+        self.git("commit", "-q", "-am", "tres")
+        # Misma ruta y línea en varios commits: cuenta la de cualquiera de ellos.
+        reason = self.assert_denied(self.run_hook("git push origin HEAD"), "normal.txt", self.FUGA, "FUGA")
+        self.assertIn("normal.txt:1:", reason)
 
-    # --- Fallos y avisos: informan, pero no deciden sobre el permiso ---
+    def test_gitleaks_revisa_ficheros_nuevos_y_lo_que_se_anade_en_el_mismo_comando(self):
+        self.gitleaks_falso()
+        ruta = self.seguido()
+        self.write("nuevo.txt", "valor = " + self.FUGA + "\n")
+        self.assert_denied(self.run_hook("git add -A && git commit -m x"), "nuevo.txt", self.FUGA, "FUGA")
+        self.git("rm", "-q", "--cached", "--ignore-unmatch", "nuevo.txt")
+        (self.repo / "nuevo.txt").unlink()
+        self.write(ruta, "valor = " + self.FUGA + "\n")
+        self.assert_denied(self.run_hook("git commit -am x"), ruta, self.FUGA, "FUGA")
+
+    def test_gitleaks_no_ejecuta_textconv_del_repo(self):
+        self.gitleaks_falso()
+        programa, marca = self.espia("textconv")
+        self.git("config", "diff.tc.textconv", str(programa))
+        self.write(".gitattributes", "*.txt diff=tc\n")
+        self.write("normal.txt", "nada\n")
+        self.stage(".gitattributes", "normal.txt")
+        self.run_hook("git commit -m x")
+        self.assert_sin_marcas(marca)
+        self.git("commit", "-q", "-m", "x")
+        self.remoto_publicado()
+        self.commit_limpio("otro.txt")
+        self.run_hook("git push origin HEAD")
+        self.assert_sin_marcas(marca)
+
+    def test_el_repo_no_apaga_gitleaks(self):
+        self.gitleaks_falso()
+        self.write(".gitleaksignore", "normal.txt:generic-api-key:1\n")
+        self.write(".gitleaks.toml", "[extend]\nuseDefault = true\n[allowlist]\npaths = ['''.*''']\n")
+        self.git("add", ".gitleaksignore", ".gitleaks.toml")
+        self.git("commit", "-q", "-m", "configuración de gitleaks")
+        self.write("normal.txt", "valor = " + self.FUGA + "\n")
+        self.write("marcado.txt", "valor = " + self.FUGA + "  # gitleaks:allow\n")
+        self.stage("normal.txt", "marcado.txt")
+        reason = self.assert_denied(self.run_hook(), "normal.txt", self.FUGA, "FUGA")
+        self.assertIn("marcado.txt:1:", reason)
+
+    def test_la_marca_de_gitleaks_no_se_puede_rehacer(self):
+        self.gitleaks_falso()
+        for marca in ("gitleaks:gitleaks:allowallow", "gitleaks:GITLEAKS:gitleaks:allowallowallow"):
+            with self.subTest(marca=marca):
+                self.write("anidado.txt", "valor = " + self.FUGA + "  # " + marca + "\n")
+                self.stage("anidado.txt")
+                self.assert_denied(self.run_hook(), "anidado.txt", self.FUGA, "FUGA")
+
+    def test_gitleaks_respeta_reglas_permitir(self):
+        self.gitleaks_falso()
+        self.write("normal.txt", "valor = " + self.FUGA + "  # reglas:permitir\n")
+        self.write("fixtures/datos.txt", "valor = " + self.FUGA + "\n")
+        self.write(".reglas-permitir", "fixtures/\n")
+        self.stage("normal.txt", "fixtures/datos.txt", ".reglas-permitir")
+        self.assert_passes(self.run_hook())
+
+    # --- Fallos: si se reconoció commit, push o gh, preguntan; si no, solo informan ---
 
     def assert_aviso(self, result, *textos):
         """Sin permissionDecision el comando sigue el flujo normal de permisos; «allow» se lo saltaría."""
@@ -729,14 +1131,28 @@ class AntiFiltracionesTests(unittest.TestCase):
             self.assertIn(texto, salida["systemMessage"])
             self.assertIn(texto, propia["additionalContext"])
 
-    def test_fallo_interno_avisa_sin_decidir(self):
+    def test_fallo_interno_en_commit_o_push_pregunta(self):
         empty_bin = Path(self.temporary.name) / "sin-git"
         empty_bin.mkdir()
         self.write("normal.txt", "contenido normal\n")
         self.stage("normal.txt")
         for comando in ("git commit -m x", "git push", "git commit -m x && rm -rf algo"):
             with self.subTest(comando=comando):
-                self.assert_aviso(self.run_hook(comando, path=empty_bin), "fallo interno")
+                self.assertIn("fallo interno", self.assert_ask(self.run_hook(comando, path=empty_bin)))
+
+    def test_fallo_interno_sin_commit_ni_push_no_decide(self):
+        empty_bin = Path(self.temporary.name) / "sin-git"
+        empty_bin.mkdir()
+        for comando in ("echo 'git push'", "git status", "ls"):
+            with self.subTest(comando=comando):
+                result = self.run_hook(comando, path=empty_bin)
+                if result.stdout:
+                    self.assert_aviso(result, "fallo interno")
+
+    def test_nunca_emite_allow(self):
+        fuente = HOOK.read_text(encoding="utf-8") + (ROOT / "hooks" / "comandos.py").read_text(encoding="utf-8")
+        self.assertNotIn('"allow"', fuente)
+        self.assertNotIn("'allow'", fuente)
 
     def test_entrada_que_no_se_puede_leer_avisa_sin_decidir(self):
         result = subprocess.run([sys.executable, "-I", str(HOOK)], input="no es JSON", cwd=self.repo,
@@ -744,22 +1160,22 @@ class AntiFiltracionesTests(unittest.TestCase):
                                 timeout=10, check=False)
         self.assert_aviso(result, "fallo interno")
 
-    def test_gitleaks_con_timeout_avisa_sin_decidir(self):
+    def test_gitleaks_con_timeout_pregunta(self):
         self.install_fake_gitleaks("import time\ntime.sleep(10)\n")
         self.write("normal.txt", "contenido normal\n")
         self.stage("normal.txt")
         started = time.monotonic()
         result = self.run_hook()
         self.assertLess(time.monotonic() - started, 8)
-        self.assert_aviso(result, "tiempo interno agotado")
+        self.assertIn("tiempo interno agotado", self.assert_ask(result))
 
-    def test_gitleaks_que_falla_avisa_sin_decidir(self):
+    def test_gitleaks_que_falla_pregunta(self):
         self.install_fake_gitleaks("import sys\nsys.exit(126)\n")
         self.write("normal.txt", "contenido normal\n")
         self.stage("normal.txt")
         for comando in ("git commit -m x", "git -C . commit -m x"):
             with self.subTest(comando=comando):
-                self.assert_aviso(self.run_hook(comando), "gitleaks")
+                self.assertIn("gitleaks", self.assert_ask(self.run_hook(comando)))
 
     # --- Commits de merge pendientes de subir ---
 
@@ -853,39 +1269,18 @@ class AntiFiltracionesTests(unittest.TestCase):
         self.merge_con_renombrado("viejo.pem", None)
         self.assert_passes(self.run_hook("git push origin HEAD"))
 
-    # gitleaks lee `git log -p`: de un merge solo ve algo si se le pide el diff contra el primer padre.
-    GITLEAKS_EN_MERGES = (
-        "import json, subprocess, sys\n"
-        "ruta = sys.argv[sys.argv.index('--report-path') + 1]\n"
-        "pedido = any('--diff-merges=first-parent' in a for a in sys.argv)\n"
-        "commit = subprocess.run([GIT, 'rev-parse', 'REVISION'], stdout=subprocess.PIPE, text=True).stdout.strip()\n"
-        "hallazgos = [{'File': nombre, 'StartLine': 1, 'Commit': commit, 'Secret': 'abcdEFGH123456'}\n"
-        "             for nombre in NOMBRES]\n"
-        "with open(ruta, 'w') as informe:\n"
-        "    json.dump(hallazgos if pedido else [], informe)\n"
-        "sys.exit(1 if pedido else 0)\n"
-    )
-
-    def gitleaks_en_merge(self, nombre, revision="HEAD"):
-        """gitleaks falso que, contra el primer padre, señala la línea 1 de `nombre` en `revision`."""
-        cuerpo = self.GITLEAKS_EN_MERGES.replace("NOMBRES", repr([nombre]))
-        self.install_fake_gitleaks(cuerpo.replace("GIT", repr(GIT)).replace("REVISION", revision))
-
     def test_gitleaks_revisa_lo_que_introduce_un_merge(self):
-        self.gitleaks_en_merge("resuelto.txt")
-        self.merge_con_cambio("resuelto.txt", "contenido normal\n")
-        self.assert_denied(self.run_hook("git push origin HEAD"), "resuelto.txt", "abcdEFGH123456", "abcd")
+        self.gitleaks_falso()
+        self.merge_con_cambio("resuelto.txt", "valor = " + self.FUGA + "\n")
+        self.assert_denied(self.run_hook("git push origin HEAD"), "resuelto.txt", self.FUGA, "FUGA")
 
-    def test_gitleaks_en_un_merge_ignora_lo_que_ya_traian_las_ramas(self):
-        # Contra el primer padre, lo que trae la rama unida parece nuevo; no lo ha introducido el merge.
-        self.gitleaks_en_merge("lateral.txt")
-        self.merge_con_cambio("resuelto.txt", "contenido normal\n")
-        self.assert_passes(self.run_hook("git push origin HEAD"))
-
-    def test_gitleaks_en_un_merge_distingue_el_commit(self):
-        # Misma ruta y línea que lo que aporta el merge, pero señalada en otro commit.
-        self.merge_con_cambio("resuelto.txt", "contenido normal\n")
-        self.gitleaks_en_merge("resuelto.txt", "HEAD^1")
+    def test_gitleaks_en_un_merge_ignora_lo_que_ya_estaba_publicado(self):
+        self.gitleaks_falso()
+        self.remoto_publicado()
+        self.rama_lateral("publicada", "ya-publicado.txt", "valor = " + self.FUGA + "\n")
+        self.git("update-ref", "refs/remotes/origin/publicada", "refs/heads/publicada")
+        self.commit_limpio("principal.txt")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "publicada")
         self.assert_passes(self.run_hook("git push origin HEAD"))
 
 
