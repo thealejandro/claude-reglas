@@ -796,14 +796,15 @@ class AntiFiltracionesTests(unittest.TestCase):
         global_config = Path(self.temporary.name) / "gitconfig-global"
         global_config.write_text('[filter "lfs"]\n\tclean = {0}\n\trequired = true\n'
                                  '[filter "copia"]\n\tclean = {1}\n'.format(puntero, copia), encoding="utf-8")
-        entorno = {"GIT_CONFIG_GLOBAL": str(global_config)}
+        # Sin la configuración del sistema: un git-lfs instalado en la máquina ganaría a estos filtros.
+        entorno = {"GIT_CONFIG_GLOBAL": str(global_config), "GIT_CONFIG_NOSYSTEM": "1"}
         self.write(".gitattributes", "*.bin filter=lfs\n*.cp filter=copia\n")
         self.write("datos.bin", "nada\n")
         self.write("datos.cp", "nada\n")
         self.write("otro.txt", "nada\n")
-        subprocess.run([GIT, "add", ".gitattributes", "datos.bin", "datos.cp", "otro.txt"], cwd=self.repo,
-                       env=dict(os.environ, **entorno), check=True)
-        self.git("commit", "-q", "-m", "filtros globales")
+        for orden in (["add", ".gitattributes", "datos.bin", "datos.cp", "otro.txt"],
+                      ["commit", "-q", "-m", "filtros globales"]):
+            subprocess.run([GIT] + orden, cwd=self.repo, env=dict(os.environ, **entorno), check=True)
         # Fechas anteriores al índice: si no, git compararía el contenido (índice «racy»).
         for nombre in ("datos.bin", "datos.cp", "otro.txt"):
             os.utime(self.repo / nombre, (1, 1))
