@@ -568,9 +568,39 @@ class AntiFiltracionesTests(unittest.TestCase):
     def test_cd_tras_o_sin_nada_que_revisar_no_pregunta(self):
         self.carpeta_hermana()
         for comando in ("true || cd ../plano; git commit -m x", "true || cd ../no-existe; git commit -m x",
-                        'true || cd "$NO_DEFINIDA"; git commit -m x'):
+                        'true || cd "$NO_DEFINIDA"; cd {0} && git commit -m x'.format(self.repo)):
             with self.subTest(comando=comando):
                 self.assert_passes(self.run_hook(comando))
+
+    def test_cd_tras_o_a_una_carpeta_desconocida_pregunta(self):
+        self.carpeta_hermana()
+        for comando in ('false || cd "$NO_DEFINIDA"; git commit -m x',
+                        'false || cd "$(buscar-repo)"; git push',
+                        "false || cd -; git commit -m x",
+                        "false || popd; git commit -m x",
+                        'false || cd "$NO_DEFINIDA"; cd . && git commit -m x',
+                        'false || cd "$NO_DEFINIDA"; git -C sub commit -m x',
+                        'false || cd "$NO_DEFINIDA"; bash -c \'git commit -m x\'',
+                        'false || eval \'cd "$NO_DEFINIDA"\'; git commit -m x',
+                        'false || cd "$NO_DEFINIDA"; git add .; cd {0} && git commit -m x'.format(self.repo)):
+            with self.subTest(comando=comando):
+                self.assert_ask(self.run_hook(comando))
+
+    def test_demasiadas_carpetas_posibles_pregunta(self):
+        self.otro_repo()
+        cadena = "".join("false || cd ../d{0}; ".format(numero) for numero in range(8))
+        for comando in (cadena + "false || cd ../otro; git commit -m x",
+                        cadena + "false || cd ../otro; cd . && git commit -m x",
+                        cadena + "false || cd ../otro; git push"):
+            with self.subTest(comando=comando):
+                self.assert_ask(self.run_hook(comando))
+
+    def test_eval_tras_o_conserva_las_otras_carpetas_posibles(self):
+        ruta = self.secreto_preparado()
+        self.carpeta_hermana()
+        self.carpeta_hermana("plano2")
+        comando = "[ -d nope ] && cd ../plano; true || eval 'cd ../plano2'; git commit -m x"
+        self.assert_secreto(self.run_hook(comando), ruta)
 
     def test_cd_que_ha_ocurrido_seguro_no_revisa_la_carpeta_anterior(self):
         self.secreto_preparado()

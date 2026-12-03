@@ -1081,6 +1081,11 @@ class Review:
         unchecked_add = False
         for call in calls:
             folders = list(call.alternativas)
+            if None in folders:  # también puede actuar en una carpeta que no se puede saber
+                if call.suborden in ("commit", "push"):
+                    self.doubts.append("no se puede saber en qué carpeta actúa «git {0}»".format(call.suborden))
+                else:
+                    unchecked_add = True
             try:
                 self.invoke(call, adds, unchecked_add)
             except (Doubt, HookFailure) as error:

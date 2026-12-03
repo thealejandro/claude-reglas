@@ -455,9 +455,11 @@ class Entorno:
         return Entorno(self.carpeta, self.variables, self.pila, self.comun, self.dudosas)
 
     def posibles(self, carpetas):
-        """Añade carpetas en las que también se puede acabar."""
+        """Añade carpetas en las que también se puede acabar. None: una que no se puede saber."""
         for carpeta in carpetas:
-            if carpeta != self.carpeta and carpeta not in self.dudosas and len(self.dudosas) < MAX_CARPETAS:
+            if len(self.dudosas) >= MAX_CARPETAS and carpeta != self.carpeta and carpeta not in self.dudosas:
+                carpeta = None  # no cabe: no se descarta en silencio
+            if carpeta != self.carpeta and carpeta not in self.dudosas:
                 self.dudosas.append(carpeta)
 
     def activar(self, condicion):
@@ -1035,10 +1037,10 @@ class Analisis:
             self.shell(orden, argumentos, entorno, (carpeta, alternativas), temporales, nivel)
         elif nombre == "eval":
             texto = " ".join(self.texto_de_guion(p, entorno) for p in argumentos)
-            previa = entorno.carpeta
+            previas = [entorno.carpeta, *entorno.dudosas]
             self.recorrer(Lector(texto, nivel).guion(), entorno, nivel + 1)
             if orden.antes == "||":  # quizá no se ejecute: también se puede seguir donde se estaba
-                entorno.posibles([previa])
+                entorno.posibles(previas)
         elif nombre == "git":
             self.anotar_git(argumentos, entorno, (carpeta, alternativas), temporales)
         elif nombre == "gh":
