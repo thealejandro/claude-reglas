@@ -20,17 +20,49 @@ from redaccion import CONTENT_RULES  # noqa: E402
 
 TIMEOUT = 5
 ALLOW_MARK = "reglas:permitir"
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+# Con N+1 arrobas, el diff combinado de un merge de N padres (un solo padre: el diff normal).
+HUNK_RE = re.compile(r"^(@{2,})(?: -\d+(?:,\d+)?)+ \+(\d+)(?:,\d+)? \1")
+COMBINED_HEADERS = ("diff --cc ", "diff --combined ")
 SAT_RE = re.compile(r"\bSAT\b")
 GH_RE = re.compile(r"\bgh\s+(?:(?:-R|--repo)[\s=]+\S+\s+)?(?:issue|pr)\s+(?:create|comment|edit|review)\b")
 GH_REPO_RE = re.compile(r"(?:^|\s)(?:-R|--repo)(?:\s+|=)([\w.-]+/[\w.-]+)")
 BODY_FILE_RE = re.compile(r'(?:^|\s)(?:--body-file|-F)(?:\s+|=)(?:"([^"]+)"|\'([^\']+)\'|(\S+))')
+# Los ficheros que `gh api` lee: `--input ruta` y los campos `-F clave=@ruta`.
+API_FILE_RE = re.compile(r"""(?:^|\s)(?:--input(?:\s+|=)|(?:--field(?:\s+|=)|-F=?)(?=["']?[\w\[\]-]+=["']?@))"""
+                         r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
 MAX_BODY = comandos.MAX_BODY
 MAX_UNTRACKED_FILES = 2000
 MAX_UNTRACKED_BYTES = 8 * MAX_BODY
+GITLEAKS_ALLOW_RE = re.compile(r"gitleaks:allow", re.IGNORECASE)
 COMMIT_RE = re.compile(r"\bgit\s+commit\b")
 PUSH_RE = re.compile(r"\bgit\s+push\b")
-DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--no-textconv", "--unified=0")
+# Para cuando el comando no se puede leer: si parece un commit, un push o una publicación con gh.
+OPERATION_RE = re.compile(r"\bgit\b[^\n;&|]*\b(?:commit|push)\b|\bgh\b[^\n;&|]*\b(?:issue|pr|api|release)\b")
+DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--no-textconv", "--unified=0", "--ignore-submodules=all",
+                "--submodule=short")
+# Configuración con la que git, al revisar, no ejecuta nada que pida el repo revisado.
+SAFE_CONFIG = (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull), ("log.showSignature", "false"),
+               ("submodule.recurse", "false"), ("protocol.allow", "never"))
+SAFE_ENVIRONMENT = {
+    "GIT_NO_LAZY_FETCH": "1",              # un clon parcial no pide al remoto los objetos que le faltan
+    "GIT_ALLOW_PROTOCOL": "reglas-ninguno",  # ni con un git anterior a 2.44
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_TERMINAL_PROMPT": "0",
+    "REGLAS_VACIO": "",
+    "REGLAS_NO": "false",
+}
+FILTER_NEUTRAL = (("clean", "REGLAS_VACIO"), ("smudge", "REGLAS_VACIO"), ("process", "REGLAS_VACIO"),
+                  ("required", "REGLAS_NO"))
+# Subórdenes que no leen el contenido de los ficheros: no necesitan desactivar filtros.
+WITHOUT_CONTENT = {"rev-parse", "config", "symbolic-ref", "for-each-ref", "check-attr"}
+# Un filtro de estos ámbitos lo ha instalado el usuario (git-lfs, por ejemplo), salvo que el comando los cambie.
+TRUSTED_SCOPES = {"system", "global"}
+CONFIG_LOCATION = ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
+# Marca, en el entorno de la revisión, de que el comando cambia la configuración de filtros (comandos.py).
+COMMAND_CONFIG = "REGLAS_CONFIG_DEL_COMANDO"
+FILTER_CACHE = {}
+# Línea que abre cada commit en el parche de un push; impredecible para que ningún fichero la imite.
+COMMIT_MARK = "reglas-commit-" + os.urandom(8).hex() + "="
 # Opciones de `git commit` que llevan valor: sin saltarlo, un mensaje parecería una opción o una ruta.
 COMMIT_LONG_VALUE = {"--message", "--file", "--author", "--date", "--reuse-message", "--reedit-message",
                      "--template", "--fixup", "--squash", "--cleanup", "--trailer", "--pathspec-from-file"}
@@ -51,31 +83,101 @@ class Unlocated(Doubt):
 
 
 def emit(decision, reason):
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": decision,
-        "permissionDecisionReason": reason,
-    }}, ensure_ascii=False))
+    """«deny» y «ask» deciden. «aviso» solo informa: sin permissionDecision el comando sigue la
+    confirmación normal de permisos de Claude Code, que un «allow» se saltaría."""
+    specific = {"hookEventName": "PreToolUse"}
+    output = {"hookSpecificOutput": specific}
+    if decision == "aviso":
+        output["systemMessage"] = reason
+        specific["additionalContext"] = reason
+    else:
+        specific["permissionDecision"] = decision
+        specific["permissionDecisionReason"] = reason
+    print(json.dumps(output, ensure_ascii=False))
 
 
-def run(command, cwd, deadline, env=None):
+def safe_environment(env):
+    """Entorno de cada programa que lanza la revisión, también los git que lanzan gh o el propio git."""
+    env = dict(os.environ if env is None else env)
+    # Solo `git config` lee GIT_CONFIG: con ella vería otra configuración que la que usa el resto de git.
+    env.pop("GIT_CONFIG", None)
+    env.update(SAFE_ENVIRONMENT)
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        count = 0
+    for offset, (key, value) in enumerate(SAFE_CONFIG):
+        env["GIT_CONFIG_KEY_{0}".format(count + offset)] = key
+        env["GIT_CONFIG_VALUE_{0}".format(count + offset)] = value
+    env["GIT_CONFIG_COUNT"] = str(count + len(SAFE_CONFIG))
+    return env
+
+
+def config_location_changed(env):
+    """Si el comando cambia la configuración de filtros o dónde la busca git: entonces no es la del usuario."""
+    return env is not None and (bool(env.get(COMMAND_CONFIG)) or any(env.get(name) != os.environ.get(name)
+                                                                    for name in CONFIG_LOCATION))
+
+
+def untrusted_filters(cwd, env, deadline):
+    """Filtros del repo de `cwd` que la revisión no ejecuta: los que define la configuración del propio repo
+    o del comando. Los del sistema o del usuario (git-lfs instalado por él, por ejemplo) se ejecutan como en
+    cualquier `git add`, salvo que el comando cambie dónde está esa configuración o que la del repo añada
+    extensiones de git-lfs, que son órdenes que git-lfs ejecuta al filtrar: entonces no se ejecuta ninguno."""
+    key = (os.path.realpath(cwd), tuple(sorted((name, value) for name, value in (env or os.environ).items()
+                                               if name.startswith("GIT_") or name in CONFIG_LOCATION
+                                               or name == COMMAND_CONFIG)))
+    if key not in FILTER_CACHE:
+        result = run(["git", "config", "--show-scope", "-z", "--get-regexp", r"^(filter|lfs\.extension)\."],
+                     cwd, deadline, env, filters=False)
+        if result.returncode not in (0, 1):
+            raise HookFailure("no se pudo leer la configuración de filtros de git")
+        drivers = {}
+        everything = config_location_changed(env)
+        fields = result.stdout.split("\0")
+        for scope, entry in zip(fields[0::2], fields[1::2]):
+            name = entry.partition("\n")[0]
+            if name.startswith("lfs."):
+                everything = everything or scope not in TRUSTED_SCOPES
+            elif name.count(".") >= 2:
+                drivers.setdefault(name[len("filter."):name.rindex(".")], set()).add(scope)
+        FILTER_CACHE[key] = {driver for driver, scopes in drivers.items() if everything or scopes - TRUSTED_SCOPES}
+    return FILTER_CACHE[key]
+
+
+def git_subcommand(command):
+    index = 1
+    while index < len(command) and command[index].startswith("-"):
+        index += 2 if command[index] in ("-c", "-C") else 1
+    return command[index] if index < len(command) else ""
+
+
+def run(command, cwd, deadline, env=None, input=None, filters=True):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise HookFailure("tiempo interno agotado")
     if command[0] == "git":
-        # core.fsmonitor es un programa de la configuración del repo: revisar no debe ejecutarlo.
-        command = ["git", "-c", "core.fsmonitor=false", *command[1:]]
+        # La configuración del repo revisado puede pedir que git ejecute programas al leer (fsmonitor, hooks,
+        # gpg, filtros...): aquí se desactivan. Por la línea de órdenes, que gana a cualquier otra configuración.
+        options = [option for key, value in SAFE_CONFIG for option in ("-c", key + "=" + value)]
+        if filters and git_subcommand(command) not in WITHOUT_CONTENT:
+            # Sin esos filtros, git compara el contenido tal cual está en disco; ningún nombre de driver se escapa.
+            for driver in untrusted_filters(cwd, env, deadline):
+                options += ["--config-env=filter.{0}.{1}={2}".format(driver, name, variable)
+                            for name, variable in FILTER_NEUTRAL]
+        command = ["git", *options, *command[1:]]
     try:
         return subprocess.run(
             command,
             cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
+            env=safe_environment(env),
+            input=input,
+            stdin=subprocess.DEVNULL if input is None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
-            timeout=remaining,
+            timeout=max(0.01, deadline - time.monotonic()),
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -103,16 +205,30 @@ def staged_patch(root, deadline, env=None):
     return result.stdout
 
 
+def push_patch(root, revisions, deadline, env=None):
+    """Lo que introduce cada commit que se sube. Sin --cc, los de merge salen sin diff."""
+
+    def log(*options):
+        result = run(git_command("log", *options, *revisions, "--"), root, deadline, env)
+        if result.returncode != 0:
+            raise HookFailure("git log de commits pendientes no pudo completarse")
+        return result.stdout
+
+    patch = log("--format=" + COMMIT_MARK + "%H", "--patch", "--cc", *DIFF_OPTIONS)
+    # Un merge que solo renombra un fichero no lo muestra en su parche: sus rutas se añaden aparte.
+    listed = log("--merges", "--cc", "--no-renames", "--format=", "--name-status")
+    for line in listed.splitlines():
+        status, tab, path = line.partition("\t")
+        if tab and status.strip("D"):
+            patch += COMBINED_HEADERS[0] + path + "\n"
+    return patch
+
+
 def pending_patch(root, deadline):
     upstream = run(["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root, deadline)
     if upstream.returncode != 0:
         return None
-    result = run(git_command(
-        "log", "--format=", "--patch", *DIFF_OPTIONS, "@{u}..HEAD", "--",
-    ), root, deadline)
-    if result.returncode != 0:
-        raise HookFailure("git log de commits pendientes no pudo completarse")
-    return result.stdout
+    return push_patch(root, ["@{u}..HEAD"], deadline)
 
 
 def decode_path(value):
@@ -144,13 +260,22 @@ def header_path(line):
     return destination_path(value[marker + 1:]) if marker >= 0 else None
 
 
+def combined_header_path(line):
+    for header in COMBINED_HEADERS:
+        if line.startswith(header):
+            return decode_path(line[len(header):])
+    return None
+
+
 def parse_patch(patch, deadline=None):
+    """(rutas, líneas añadidas por ruta). De un merge cuentan solo las que aporta él mismo."""
     paths = []
     added = {}
     current = None
     deleted = False
     in_diff = False
     new_line = None
+    parents = 1
 
     def finish_file():
         if in_diff and current and not deleted:
@@ -159,40 +284,44 @@ def parse_patch(patch, deadline=None):
     for index, line in enumerate(patch.splitlines()):
         if not index % 1000:
             check_time(deadline)
-        if line.startswith("diff --git "):
+        if line.startswith(COMMIT_MARK):
             finish_file()
-            current = header_path(line)
+            in_diff = False
+            continue
+        if line.startswith(("diff --git ", *COMBINED_HEADERS)):
+            finish_file()
+            current = header_path(line) if line.startswith("diff --git ") else combined_header_path(line)
             deleted = False
             in_diff = True
             new_line = None
             continue
         if not in_diff:
             continue
-        if line.startswith("deleted file mode"):
-            deleted = True
-        elif line.startswith("rename to "):
-            current = decode_path(line[len("rename to "):])
-            deleted = False
-        elif line.startswith("+++ "):
-            value = line[4:]
-            if value == "/dev/null":
+        hunk = HUNK_RE.match(line)
+        if hunk:
+            parents = len(hunk.group(1)) - 1
+            new_line = int(hunk.group(2))
+        elif new_line is None:  # cabecera del fichero
+            if line.startswith("deleted file mode"):
                 deleted = True
-            else:
-                current = destination_path(value)
+            elif line.startswith("rename to "):
+                current = decode_path(line[len("rename to "):])
                 deleted = False
-            new_line = None
+            elif line.startswith("+++ "):
+                value = line[4:]
+                if value == "/dev/null":
+                    deleted = True
+                else:
+                    current = destination_path(value)
+                    deleted = False
         else:
-            hunk = HUNK_RE.match(line)
-            if hunk:
-                new_line = int(hunk.group(1))
-            elif line.startswith("+") and not line.startswith("+++"):
-                if current and not deleted and new_line is not None:
-                    added.setdefault(current, []).append((new_line, line[1:]))
-                    new_line += 1
-            elif line.startswith("-") and not line.startswith("---"):
+            # Una columna por padre: «-» no está en el resultado; todo «+», no venía de ningún padre.
+            marks = line[:parents]
+            if len(marks) < parents or marks.strip(" +"):
                 continue
-            elif line.startswith(" ") and new_line is not None:
-                new_line += 1
+            if marks == "+" * parents and current and not deleted:
+                added.setdefault(current, []).append((new_line, line[parents:]))
+            new_line += 1
     finish_file()
     return paths, added
 
@@ -290,15 +419,87 @@ def scan_patch(patch, allowed_paths, deadline=None):
     return scan_entries(paths, added, allowed_paths, deadline), added
 
 
-def inline_allowed(added, path, line):
-    entries = [(number, text) for number, text in added.get(path, []) if number == line]
-    return bool(entries) and all(ALLOW_MARK in text for _, text in entries)
+def mirror_parts(path):
+    """Ruta dentro de la copia: sin componentes que salgan de ella ni carpetas .git."""
+    parts = []
+    for part in normalize_path(path).split("/"):
+        if part in ("", ".", ".."):
+            continue
+        parts.append("_git" if part.lower() == ".git" else part)
+    return parts
 
 
-def relative_gitleaks_path(path, root):
-    if os.path.isabs(path):
-        path = os.path.relpath(path, root)
-    return normalize_path(path)
+def write_mirror(source, added, allowed_paths, deadline=None):
+    """Copia, para gitleaks, de las líneas añadidas que no estén permitidas; entre tramos no seguidos, una
+    línea en blanco. Si varios commits añaden la misma línea de un fichero, cada versión va a una capa
+    (carpeta) distinta. Devuelve {ruta en la copia: (ruta original, línea original de cada línea copiada)}."""
+    layers = []
+    for path, entries in added.items():
+        if path_allowed(path, allowed_paths):
+            continue
+        seen = {}
+        for number, text in entries:
+            if ALLOW_MARK in text:
+                continue
+            layer = seen.get(number, 0)
+            seen[number] = layer + 1
+            while len(layers) <= layer:
+                layers.append({})
+            layers[layer].setdefault(path, {})[number] = text
+    mirrored = {}
+    for index, layer in enumerate(layers):
+        for path, lines in layer.items():
+            check_time(deadline)
+            parts = mirror_parts(path)
+            if not parts:
+                continue
+            numbers = []
+            text = []
+            for number in sorted(lines):
+                if numbers and number != numbers[-1] + 1:
+                    numbers.append(number)
+                    text.append("")
+                numbers.append(number)
+                # gitleaks:allow en una línea del repo apagaría su detección: no se copia (tampoco la que
+                # quedaría al quitarla).
+                line = lines[number]
+                while GITLEAKS_ALLOW_RE.search(line):
+                    line = GITLEAKS_ALLOW_RE.sub("", line)
+                text.append(line)
+            # Una ruta que en otro commit era carpeta (o al revés) va a otra carpeta de la copia.
+            for attempt in range(len(mirrored) + 2):
+                name = "/".join(["{0}-{1}".format(index, attempt), *parts])
+                target = os.path.join(source, *name.split("/"))
+                try:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with open(target, "x", encoding="utf-8", errors="replace") as copy:
+                        copy.write("\n".join(text) + "\n")
+                except OSError:
+                    continue
+                mirrored[name] = (path, numbers)
+                break
+            else:
+                raise HookFailure("no se pudo preparar la copia para gitleaks")
+    return mirrored
+
+
+def mirrored_location(item, source, mirrored):
+    """(ruta, línea) originales de un hallazgo de gitleaks en la copia."""
+    name = str(item.get("File") or "")
+    if os.path.isabs(name):
+        name = os.path.relpath(name, source)
+    name = normalize_path(name)
+    if name not in mirrored and name.startswith(os.path.basename(source) + "/"):
+        name = name[len(os.path.basename(source)) + 1:]
+    try:
+        line = int(item.get("StartLine") or 1)
+    except (TypeError, ValueError):
+        line = 1
+    if name not in mirrored:
+        # Formato que no se esperaba: el hallazgo cuenta igual, con la ruta que se pueda dar.
+        return name.partition("/")[2] or "desconocido", line
+    path, numbers = mirrored[name]
+    return path, numbers[min(max(line, 1), len(numbers)) - 1]
 
 
 def read_gitleaks_report(report_path, returncode):
@@ -316,44 +517,32 @@ def read_gitleaks_report(report_path, returncode):
     return report
 
 
-def gitleaks_scan(executable, root, actions, deadline, allowed_paths, added_by_action, log_opts=None):
-    findings = []
-    warnings = []
+def gitleaks_scan(executable, deadline, allowed_paths, added):
+    """Pasa gitleaks por una copia temporal de las líneas que se van a guardar o subir (las que ya ha sacado el
+    git endurecido de la revisión). Así gitleaks no lanza git sobre el repo revisado (ni sus filtros, textconv
+    o hooks) ni lee su .gitleaks.toml, .gitleaksignore o gitleaks:allow, que podrían apagar la detección.
+    Su configuración propia (--config del usuario, GITLEAKS_CONFIG) sí se respeta."""
     with tempfile.TemporaryDirectory(prefix="reglas-gitleaks-") as directory:
-        for index, action in enumerate(actions):
-            report_path = os.path.join(directory, "informe-{0}.json".format(index))
-            command = [
-                executable, "detect", "--source", root, "--no-banner",
-                "--report-format", "json", "--report-path", report_path,
-            ]
-            if action == "commit":
-                command.append("--staged")
-            else:
-                command.append("--log-opts=" + (log_opts or "@{u}..HEAD"))
-            try:
-                result = run(command, root, deadline)
-                if result.returncode not in (0, 1):
-                    raise HookFailure("gitleaks terminó con un error")
-                report = read_gitleaks_report(report_path, result.returncode)
-            except HookFailure as error:
-                warnings.append(str(error))
-                if deadline - time.monotonic() <= 0:
-                    break
-                continue
-            added = added_by_action.get(action, {})
-            for item in report:
-                if not isinstance(item, dict):
-                    continue
-                path = relative_gitleaks_path(str(item.get("File") or "desconocido"), root)
-                try:
-                    line = int(item.get("StartLine") or 1)
-                except (TypeError, ValueError):
-                    line = 1
-                if path_allowed(path, allowed_paths) or inline_allowed(added, path, line):
-                    continue
-                value = str(item.get("Secret") or item.get("Match") or "")
-                findings.append(make_finding(path, line, "secreto detectado por gitleaks", value))
-    return findings, warnings
+        source = os.path.join(directory, "copia")
+        os.mkdir(source)
+        mirrored = write_mirror(source, added, allowed_paths, deadline)
+        if not mirrored:
+            return []
+        report_path = os.path.join(directory, "informe.json")
+        command = [executable, "detect", "--no-git", "--source", source, "--no-banner",
+                   "--report-format", "json", "--report-path", report_path]
+        result = run(command, directory, deadline)
+        if result.returncode not in (0, 1):
+            raise HookFailure("gitleaks terminó con un error")
+        report = read_gitleaks_report(report_path, result.returncode)
+    findings = []
+    for item in report:
+        if not isinstance(item, dict):
+            continue
+        path, line = mirrored_location(item, source, mirrored)
+        value = str(item.get("Secret") or item.get("Match") or "")
+        findings.append(make_finding(path, line, "secreto detectado por gitleaks", value))
+    return findings
 
 
 def unique_findings(findings):
@@ -419,8 +608,8 @@ def active_text(texts):
 
 
 def without_references(text):
-    """La ruta de --body-file y el valor de -R no se revisan como texto; el fichero sí."""
-    return BODY_FILE_RE.sub(" ", GH_REPO_RE.sub(" ", text))
+    """La ruta de un fichero que gh lee y el valor de -R no se revisan como texto; el contenido sí."""
+    return BODY_FILE_RE.sub(" ", GH_REPO_RE.sub(" ", API_FILE_RE.sub(" ", text)))
 
 
 def split_command(command, calls):
@@ -469,12 +658,12 @@ def unparsed_calls(command, cwd):
 
 
 def github_text_check(command, cwd, deadline, analysis=None):
-    """Textos de gh issue/pr: secretos siempre; hosts, IPs, usuarios y rutas si el repo destino es público."""
+    """Textos de gh issue/pr/api: secretos siempre; hosts, IPs, usuarios y rutas si el repo destino es público."""
     calls = analysis.gh if analysis else []
+    if GH_RE.search(command) and all(call.api for call in calls):
+        calls = calls + unparsed_calls(command, cwd)
     if not calls:
-        if not GH_RE.search(command):
-            return None
-        calls = unparsed_calls(command, cwd)
+        return None
     own, rest = split_command(command, calls)
     everything = [without_references(command)] + [text for call in calls for text in call.textos]
     secrets = redaccion.buscar_secretos(active_text(everything))
@@ -499,9 +688,9 @@ def github_text_check(command, cwd, deadline, analysis=None):
             questions.append(("Anti-filtraciones: el texto contiene {0} y no se pudo comprobar si el repo destino es público "
                               "(`gh repo view --json visibility`). ¿Seguro que es privado?").format(summary))
         if call.ilegible and visibility in ("PUBLIC", None):
-            questions.append("Anti-filtraciones: no se puede leer de antemano el título o el cuerpo del issue o PR y el repo "
-                             "destino {0}. Revisa lo que se va a publicar antes de aprobar (o escríbelo en un fichero y "
-                             "usa --body-file).".format("es público" if visibility else "puede ser público"))
+            questions.append("Anti-filtraciones: no se puede leer de antemano todo lo que gh va a publicar y el repo "
+                             "destino {0}. Revísalo antes de aprobar (o dalo escrito: --title y --body-file; con "
+                             "gh api, -F body=@fichero).".format("es público" if visibility else "puede ser público"))
     if questions:
         return "ask", " ".join(dict.fromkeys(questions))
     return None
@@ -577,10 +766,10 @@ class Review:
         self.findings = []
         self.warnings = []
         self.doubts = []
-        self.gitleaks = {}  # (raíz, acción, rango) -> líneas añadidas
+        self.gitleaks = {}  # raíz -> líneas añadidas por ruta, para pasarlas por gitleaks
 
-    def git(self, args, cwd, env):
-        return run(args, cwd, self.deadline, env)
+    def git(self, args, cwd, env, input=None):
+        return run(args, cwd, self.deadline, env, input)
 
     def output(self, command, cwd, env, failure):
         result = self.git(command, cwd, env)
@@ -588,16 +777,45 @@ class Review:
             raise HookFailure(failure)
         return result.stdout
 
-    def scan(self, patch, allowed_paths, root=None, action=None, log_opts=None):
-        findings, added = scan_patch(patch, allowed_paths, self.deadline)
-        self.findings.extend(findings)
-        if action:
-            self.job(root, action, log_opts, added)
-
-    def job(self, root, action, log_opts, added):
-        lines = self.gitleaks.setdefault((root, action, log_opts), {})
+    def record(self, root, paths, added, allowed_paths):
+        self.findings.extend(scan_entries(paths, added, allowed_paths, self.deadline))
+        lines = self.gitleaks.setdefault(root, {})
         for path, entries in added.items():
             lines.setdefault(path, []).extend(entries)
+
+    def scan(self, patch, allowed_paths, root):
+        """Contenido que git ya tiene guardado (índice o commits): es tal cual el que se guarda o sube."""
+        self.record(root, *parse_patch(patch, self.deadline), allowed_paths)
+
+    def scan_worktree(self, root, env, paths, added, allowed_paths):
+        """Contenido del árbol de trabajo. El que git pasará por un filtro que la revisión no ejecuta no es el que
+        se va a guardar: esos ficheros quedan en duda (su nombre sí se revisa)."""
+        filtered = self.filtered(root, env, [*paths, *added])
+        by_driver = {}
+        for path, driver in filtered.items():
+            by_driver.setdefault(driver, []).append(path)
+        for driver, names in sorted(by_driver.items()):
+            shown = ", ".join(names[:5]) + (" y {0} más".format(len(names) - 5) if len(names) > 5 else "")
+            self.doubts.append("{0} pasa{1} por el filtro «{2}», que depende de la configuración del propio "
+                               "repositorio, y la revisión no lo ejecuta".format(shown, "n" if len(names) > 1 else "",
+                                                                                driver))
+        self.record(root, paths, {path: entries for path, entries in added.items() if path not in filtered},
+                    allowed_paths)
+
+    def filtered(self, root, env, paths):
+        """{ruta: filtro} de las rutas que git pasará por un filtro que la revisión no ejecuta."""
+        paths = [path for path in dict.fromkeys(paths) if path and "\0" not in path]
+        if not paths:
+            return {}
+        untrusted = untrusted_filters(root, env, self.deadline)
+        if not untrusted:
+            return {}
+        result = self.git(["git", "check-attr", "-z", "--stdin", "filter"], root, env,
+                          input="".join(path + "\0" for path in paths))
+        if result.returncode != 0:
+            raise HookFailure("git check-attr no pudo completarse")
+        fields = result.stdout.split("\0")
+        return {path: value for path, value in zip(fields[0::3], fields[2::3]) if value in untrusted}
 
     def locate(self, call):
         """(raíz, entorno) del repo en el que actúa `call`, o None si allí no hay repositorio."""
@@ -605,36 +823,57 @@ class Review:
         if call.carpeta is None or not os.path.isdir(call.carpeta):
             raise Unlocated("no se puede saber en qué carpeta actúa «{0}»".format(name))
         env = dict(os.environ, **call.variables) if call.variables else None
-        result = self.git(["git", "rev-parse", "--show-toplevel"], call.carpeta, env)
-        if result.returncode == 0 and result.stdout.strip():
-            return os.path.realpath(result.stdout.strip()), env
-        if call.suborden == "push" and self.git(["git", "rev-parse", "--git-dir"], call.carpeta, env).returncode == 0:
-            return os.path.realpath(call.carpeta), env  # repo sin árbol de trabajo
+        if call.config_propia:
+            env = dict(os.environ if env is None else env, **{COMMAND_CONFIG: "1"})
+        result = self.git(["git", "rev-parse", "--show-toplevel", "--absolute-git-dir"], call.carpeta, env)
+        found = result.stdout.splitlines()
+        if result.returncode == 0 and len(found) == 2 and found[0]:
+            root, directory = os.path.realpath(found[0]), os.path.realpath(found[1])
+            # Un repositorio guardado como contenido del proyecto trae su propia configuración: no se sabe qué hará.
+            if directory != os.path.join(root, ".git") and directory.startswith(root.rstrip(os.sep) + os.sep):
+                raise Doubt("«{0}» usa un repositorio guardado dentro del propio proyecto".format(name))
+            return root, env
+        if call.suborden == "push":
+            result = self.git(["git", "rev-parse", "--absolute-git-dir"], call.carpeta, env)
+            if result.returncode == 0 and result.stdout.strip():  # repo sin árbol de trabajo
+                if self.inside_project(os.path.realpath(result.stdout.strip()), env):
+                    raise Doubt("«{0}» usa un repositorio guardado dentro del propio proyecto".format(name))
+                return os.path.realpath(call.carpeta), env
         if call.repo_nuevo:
             raise Unlocated("«{0}» actúa en un repositorio que este mismo comando crea o clona".format(name))
         return None  # allí no hay repositorio: git no va a guardar ni subir nada
 
-    def tree_patch(self, directory, env, paths):
-        """Cambios de los ficheros versionados frente al último commit (estén preparados o no)."""
+    def inside_project(self, directory, env):
+        """Si el repo sin árbol de trabajo `directory` está dentro del árbol de trabajo de otro repo."""
+        env = {name: value for name, value in (os.environ if env is None else env).items()
+               if name not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")}
+        result = self.git(["git", "rev-parse", "--show-toplevel"], os.path.dirname(directory), env)
+        if result.returncode != 0 or not result.stdout.strip():
+            return False
+        root = os.path.realpath(result.stdout.strip())
+        return directory != os.path.join(root, ".git") and directory.startswith(root.rstrip(os.sep) + os.sep)
+
+    def tree_patch(self, directory, root, env, paths, allowed_paths):
+        """Revisa los cambios de los ficheros versionados frente al último commit (estén preparados o no)."""
         base = "HEAD"
         if self.git(["git", "rev-parse", "--verify", "--quiet", "HEAD"], directory, env).returncode != 0:
             base = self.output(["git", "hash-object", "-t", "tree", os.devnull], directory, env,
                                "no se pudo preparar la comparación sin commits").strip()
-        return self.output(git_command("diff", *DIFF_OPTIONS, base, "--", *paths), directory, env,
-                           "git diff de los cambios sin preparar no pudo completarse")
+        patch = self.output(git_command("diff", *DIFF_OPTIONS, base, "--", *paths), directory, env,
+                            "git diff de los cambios sin preparar no pudo completarse")
+        self.scan_worktree(root, env, *parse_patch(patch, self.deadline), allowed_paths)
 
     def commit(self, call, root, env, previous_adds):
         allowed_paths = load_allowed_paths(root)
         flags, paths = commit_options(call.argumentos)
         whole = bool(flags & {"--all", "--patch", "--interactive", "--pathspec-from-file"}) or None in paths
         only = bool(paths) and not whole and "--include" not in flags
-        self.job(root, "commit", None, {})
         if not only:
-            self.scan(staged_patch(root, self.deadline, env), allowed_paths, root, "commit")
+            self.scan(staged_patch(root, self.deadline, env), allowed_paths, root)
         if whole:
-            self.scan(self.tree_patch(root, env, []), allowed_paths, root, "commit")
+            self.tree_patch(root, root, env, [], allowed_paths)
         elif paths:
-            self.scan(self.tree_patch(call.carpeta, env, paths), allowed_paths, root, "commit")
+            self.tree_patch(call.carpeta, root, env, paths, allowed_paths)
         if whole or paths:
             self.written(call, root, env, [] if whole else paths, True, False, allowed_paths)
         for add, add_root, add_env in previous_adds:
@@ -651,7 +890,7 @@ class Review:
         if not paths and not everything:
             return
         specs = [":/"] if not paths or None in paths else paths
-        self.scan(self.tree_patch(call.carpeta, env, specs), allowed_paths)
+        self.tree_patch(call.carpeta, root, env, specs, allowed_paths)
         tracked_only = bool(flags & {"--update", "--patch", "--edit"})
         self.written(call, root, env, specs, tracked_only, "--force" in flags, allowed_paths)
         if tracked_only:
@@ -659,11 +898,13 @@ class Review:
         exclude = [] if "--force" in flags else ["--exclude-standard"]
         listed = self.output(["git", "ls-files", "--others", *exclude, "-z", "--full-name", "--", *specs],
                              call.carpeta, env, "git ls-files de los ficheros nuevos no pudo completarse")
-        self.new_files(root, [name for name in listed.split("\0") if name], allowed_paths)
+        self.new_files(root, env, [name for name in listed.split("\0") if name], allowed_paths)
 
     def written(self, call, root, env, specs, tracked_only, force, allowed_paths):
         """Lo que el mismo comando escribe antes de guardarlo: en disco aún no está."""
         everything = not specs or ":/" in specs
+        names = []
+        added = {}
         for path, content in call.escritos.items():
             if not os.path.isabs(path):
                 continue
@@ -680,15 +921,15 @@ class Review:
                     continue
             elif not force and self.git(["git", "check-ignore", "-q", "--", name], root, env).returncode == 0:
                 continue
-            added = {}
+            names.append(name)
             if content is not None:
                 previous = self.git(["git", "show", "--no-textconv", "HEAD:" + name], root, env)
                 saved = set(previous.stdout.splitlines()) if previous.returncode == 0 else set()
                 added[name] = [(number, line) for number, line in enumerate(content.splitlines(), 1)
                                if line not in saved]
-            self.findings.extend(scan_entries([name], added, allowed_paths, self.deadline))
+        self.scan_worktree(root, env, names, added, allowed_paths)
 
-    def new_files(self, root, names, allowed_paths):
+    def new_files(self, root, env, names, allowed_paths):
         added = {}
         total = 0
         skipped = len(names) > MAX_UNTRACKED_FILES
@@ -713,7 +954,7 @@ class Review:
                 continue
             total += len(data)
             added[name] = list(enumerate(data.decode("utf-8", "replace").splitlines(), 1))
-        self.findings.extend(scan_entries(names, added, allowed_paths, self.deadline))
+        self.scan_worktree(root, env, names, added, allowed_paths)
         if skipped:
             self.doubts.append("hay demasiados ficheros nuevos, o demasiado grandes, para revisarlos todos")
 
@@ -818,13 +1059,13 @@ class Review:
         revisions = self.push_range(call, root, env)
         if revisions is None:
             return
-        patch = self.output(git_command("log", "--format=", "--patch", *DIFF_OPTIONS, *revisions, "--"),
-                            root, env, "git log de commits pendientes no pudo completarse")
-        self.scan(patch, allowed_paths, root, "push", " ".join(revisions))
+        self.scan(push_patch(root, revisions, self.deadline, env), allowed_paths, root)
 
     def invoke(self, call, adds, unchecked_add):
         located = self.locate(call)
         if located is None:
+            if call.suborden in ("commit", "push"):
+                raise Doubt("no se encuentra el repositorio en el que actúa «git {0}»".format(call.suborden))
             return
         if call.suborden == "commit":
             if unchecked_add:
@@ -840,6 +1081,11 @@ class Review:
         unchecked_add = False
         for call in calls:
             folders = list(call.alternativas)
+            if None in folders:  # también puede actuar en una carpeta que no se puede saber
+                if call.suborden in ("commit", "push"):
+                    self.doubts.append("no se puede saber en qué carpeta actúa «git {0}»".format(call.suborden))
+                else:
+                    unchecked_add = True
             try:
                 self.invoke(call, adds, unchecked_add)
             except (Doubt, HookFailure) as error:
@@ -874,37 +1120,33 @@ class Review:
         root = repository_root(cwd, self.deadline)
         allowed_paths = load_allowed_paths(root)
         if "commit" in kinds:
-            self.scan(staged_patch(root, self.deadline), allowed_paths, root, "commit")
+            self.scan(staged_patch(root, self.deadline), allowed_paths, root)
         if "push" in kinds:
             patch = pending_patch(root, self.deadline)
             if patch is not None:
-                self.scan(patch, allowed_paths, root, "push")
+                self.scan(patch, allowed_paths, root)
 
     def run_gitleaks(self):
         executable = shutil.which("gitleaks")
         if not executable:
             return
-        for (root, action, log_opts), added in self.gitleaks.items():
+        for root, added in self.gitleaks.items():
             try:
-                extra, warnings = gitleaks_scan(
-                    executable, root, [action], self.deadline, load_allowed_paths(root), {action: added}, log_opts)
-            except (HookFailure, OSError) as error:
-                extra, warnings = [], ["gitleaks no pudo ejecutarse ({0})".format(type(error).__name__)]
-            self.findings.extend(extra)
-            self.warnings.extend(warnings)
+                self.findings.extend(gitleaks_scan(executable, self.deadline, load_allowed_paths(root), added))
+            except HookFailure as error:
+                self.warnings.append("gitleaks no pudo completar la revisión ({0})".format(error))
+            except OSError as error:
+                self.warnings.append("gitleaks no pudo ejecutarse ({0})".format(type(error).__name__))
 
     def decision(self):
+        """«deny» con hallazgos; «ask» si algo quedó sin revisar o falló una parte de la revisión."""
         findings = unique_findings(self.findings)
         if findings:
             return "deny", decision_reason(findings, self.warnings)
-        warnings = "; ".join(sorted(set(self.warnings)))
-        if self.doubts:
-            reason = "Anti-filtraciones: no se pudo revisar todo lo que git va a guardar o subir: {0}. " \
-                     "Compruébalo antes de aprobar.".format("; ".join(dict.fromkeys(self.doubts)))
-            return "ask", reason + (" Avisos: " + warnings if warnings else "")
-        if warnings:
-            return "allow", "Anti-filtraciones: revisión propia sin hallazgos, pero {0}; se permite la operación.".format(
-                warnings)
+        problems = list(dict.fromkeys(self.doubts + sorted(set(self.warnings))))
+        if problems:
+            return "ask", ("Anti-filtraciones: no se pudo revisar todo lo que git va a guardar o subir: {0}. "
+                           "Compruébalo antes de aprobar.").format("; ".join(problems))
         return None
 
 
@@ -917,25 +1159,25 @@ def git_check(command, cwd, deadline, analysis=None):
                     if len(pattern.findall(command)) > plain.count(kind)}
     if not unrecognized and not recognized:
         return None
-    # Formas que antes el hook ni miraba (`git -C …`): pueden bloquear o preguntar, pero un fallo o un
-    # aviso no emite «allow», que se saltaría la confirmación de permisos de Claude Code.
-    new_form = not (COMMIT_RE.search(command) or PUSH_RE.search(command))
-    try:
-        review = Review(deadline)
-        review.invocations(calls, cwd)
-        if unrecognized:
-            try:
-                review.textual(command, cwd, unrecognized)
-            except HookFailure:
-                if not recognized:
-                    raise
-        review.run_gitleaks()
-        decision = review.decision()
-    except Exception:
-        if new_form:
-            return None
-        raise
-    return None if new_form and decision and decision[0] == "allow" else decision
+    review = Review(deadline)
+    review.invocations(calls, cwd)
+    if unrecognized:
+        try:
+            review.textual(command, cwd, unrecognized)
+        except HookFailure as error:
+            if not recognized:
+                raise
+            review.warnings.append("no se pudo revisar «git {0}» escrito de otra forma ({1})".format(
+                "/".join(sorted(unrecognized)), error))
+    review.run_gitleaks()
+    return review.decision()
+
+
+def recognized_operation(command, analysis):
+    """Si el comando hace commit, push o publica con gh (o no se pudo leer y lo parece)."""
+    if analysis is None:
+        return bool(OPERATION_RE.search(command))
+    return bool(analysis.gh) or any(call.suborden in ("commit", "push") for call in analysis.git)
 
 
 def analyze(command, cwd, deadline):
@@ -955,13 +1197,7 @@ def analyze(command, cwd, deadline):
         return None
 
 
-def main():
-    deadline = time.monotonic() + TIMEOUT
-    data = json.load(sys.stdin)
-    tool_input = data.get("tool_input") or {}
-    command = tool_input.get("command") or ""
-    cwd = data.get("cwd") or os.getcwd()
-    analysis = analyze(command, cwd, deadline)
+def check(command, cwd, deadline, analysis):
     github = github_text_check(command, cwd, deadline, analysis)
     if github and github[0] == "deny":
         emit(*github)
@@ -972,7 +1208,7 @@ def main():
     except Exception as error:
         if not github:
             raise
-        git = ("allow", "No se pudo revisar la parte de git ({0}).".format(type(error).__name__))
+        git = ("ask", "No se pudo revisar la parte de git (fallo interno: {0}).".format(type(error).__name__))
     if git and git[0] == "deny":
         emit(*git)
     elif github:
@@ -981,11 +1217,27 @@ def main():
         emit(*git)
 
 
+def main():
+    deadline = time.monotonic() + TIMEOUT
+    data = json.load(sys.stdin)
+    tool_input = data.get("tool_input") or {}
+    command = tool_input.get("command") or ""
+    cwd = data.get("cwd") or os.getcwd()
+    analysis = analyze(command, cwd, deadline)
+    try:
+        check(command, cwd, deadline, analysis)
+    except Exception as error:
+        # Si el comando guarda, sube o publica algo, una revisión que falla no lo da por bueno.
+        if not recognized_operation(command, analysis):
+            raise
+        emit("ask", "Anti-filtraciones: fallo interno ({0}); no se pudo revisar lo que el comando guarda, sube "
+                    "o publica. Compruébalo antes de aprobar.".format(type(error).__name__))
+
+
 if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        emit("allow", "Anti-filtraciones: fallo interno ({0}); se permite la operación.".format(
-            type(error).__name__,
-        ))
+        emit("aviso", "Anti-filtraciones: fallo interno ({0}); no se revisó el comando y sigue la confirmación "
+                      "normal de permisos.".format(type(error).__name__))
     sys.exit(0)

@@ -25,17 +25,33 @@ ABREN_BLOQUE = {"if", "while", "until", "for", "select", "case"}
 CIERRAN_BLOQUE = {"fi", "done", "esac"}
 FIN_DE_CASO = (";;", ";&", ";;&")
 EN_CADENA = ("&&",) + TUBERIA
+Y_O = ("&&", "||") + TUBERIA
+# Palabras tras las que empieza una orden dentro de un grupo o bloque.
+ABREN_GRUPO = {"{", "if", "then", "else", "elif", "while", "until", "do"}
 FUNCION = "función"  # marca en el guion: lo que sigue es el cuerpo de una función
 VARIABLE_CON_DEFECTO = re.compile(r"^([A-Za-z_]\w*)(:?)-(.*)$", re.DOTALL)
 LLAVES = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
 ENVOLTORIOS = {"command", "builtin", "exec", "nohup", "env", "sudo", "doas", "nice", "ionice", "time",
                "timeout", "stdbuf", "setsid", "xargs", "chronic", "unbuffer"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+# Configuración que, cambiada por el propio comando, decide qué filtros pasa git a un fichero.
+CLAVES_DE_FILTROS = ("filter.", "lfs.", "include", "core.attributesfile", "attr.")
+VARIABLES_DE_CONFIGURACION = ("HOME", "XDG_CONFIG_HOME")
+ENTORNO_CAMBIADO = "-entorno"  # `env -i`, `sudo`...: no es un nombre de variable posible
 ENTRADA_ESTANDAR = ("-", "/dev/stdin", "/dev/fd/0")
 GH_VERBOS = {"create", "new", "comment", "edit", "review"}
 # Opciones cortas de gh que llevan valor: de ellas depende dónde acaba un grupo como -abc.
 GH_CON_VALOR = {"comment": "bFR", "review": "bFR"}
 GH_CON_VALOR_RESTO = "abBFHlmprRtT"
+# Con ellas `gh pr create` saca de los commits el título y el cuerpo que no se le den.
+GH_RELLENO = ("--fill", "--fill-first", "--fill-verbose")
+GH_API_CORTAS = {"F": "--field", "f": "--raw-field", "H": "--header", "X": "--method", "q": "--jq",
+                 "t": "--template", "p": "--preview"}
+GH_API_CON_VALOR = set(GH_API_CORTAS.values()) | {"--input", "--hostname", "--cache"}
+# De `gh api` solo se revisa lo que escribe en issues y PR; DESCONOCIDO marca un tramo que no se puede saber.
+DESCONOCIDO = "\0"
+GH_API_TEXTO = re.compile(r"repos/([^/]+)/([^/]+)/(?:issues|pulls)(?:/|$)")
+GH_API_OTRO = re.compile(r"repos/[^/\0]+/[^/\0]+/[^/\0]+(?:/|$)")
 # Tramos sin nada especial: se leen de una vez (carácter a carácter, un cuerpo largo agota el tiempo).
 EN_PALABRA = re.compile(r"[^ \t\r\n;&|()<>\\'\"`$]+")
 EN_DOBLES = re.compile(r'[^"\\`$]+')
@@ -107,6 +123,7 @@ class Orden:
         self.antes = anterior
         self.despues = ""
         self.previa = None  # orden que alimenta su entrada por una tubería
+        self.inicio_de_grupo = False  # su orden abre un grupo: el operador de antes es del grupo, no suyo
 
 
 class Lector:
@@ -438,9 +455,11 @@ class Entorno:
         return Entorno(self.carpeta, self.variables, self.pila, self.comun, self.dudosas)
 
     def posibles(self, carpetas):
-        """Añade carpetas en las que también se puede acabar."""
+        """Añade carpetas en las que también se puede acabar. None: una que no se puede saber."""
         for carpeta in carpetas:
-            if carpeta != self.carpeta and carpeta not in self.dudosas and len(self.dudosas) < MAX_CARPETAS:
+            if len(self.dudosas) >= MAX_CARPETAS and carpeta != self.carpeta and carpeta not in self.dudosas:
+                carpeta = None  # no cabe: no se descarta en silencio
+            if carpeta != self.carpeta and carpeta not in self.dudosas:
                 self.dudosas.append(carpeta)
 
     def activar(self, condicion):
@@ -461,6 +480,7 @@ class Git:
         self.carpeta = carpeta        # None: no se puede saber
         self.argumentos = argumentos  # [(Palabra, texto o None)]
         self.variables = variables    # GIT_DIR y GIT_WORK_TREE
+        self.config_propia = False    # el comando cambia la configuración de filtros o atributos, o dónde está
         self.repo_nuevo = repo_nuevo  # el comando crea o clona un repo antes
         self.alternativas = list(alternativas)  # otras carpetas en las que también puede actuar
         self.escritos = escritos or {}  # ficheros que el comando escribe antes: ruta -> contenido o None
@@ -475,11 +495,17 @@ class Gh:
         self.repo_desconocido = False
         self.textos = []              # título y cuerpo ya leídos
         self.ilegible = False
+        self.api = False              # es un `gh api`, no un `gh issue`/`gh pr`
 
 
 def tiene_llaves(palabra):
     """`{a,b}` o `{1..3}` sin comillas: la shell lo convierte en varios argumentos."""
     return bool(LLAVES.search("".join(p.texto for p in palabra.partes if p.tipo == "lit" and not p.citada)))
+
+
+def config_de_filtros_por_variable(nombre):
+    return nombre == ENTORNO_CAMBIADO or nombre in VARIABLES_DE_CONFIGURACION or nombre.startswith(
+        ("GIT_CONFIG", "GIT_ATTR"))
 
 
 def unir(carpeta, ruta):
@@ -490,6 +516,129 @@ def unir(carpeta, ruta):
     if carpeta is None:
         return None
     return os.path.join(carpeta, ruta) if ruta else carpeta
+
+
+class Grupo:
+    """`( )`, `{ }` o bloque (if, while, for, case...) del guion: dónde empieza y acaba y sus operadores."""
+
+    def __init__(self, tipo, inicio, antes, funcion=False):
+        self.tipo = tipo
+        self.inicio = inicio
+        self.antes = antes
+        self.funcion = funcion  # cuerpo de una función: no se ejecuta donde se define
+        self.fin = None
+        self.despues = ""
+
+
+def grupos_del_guion(guion):
+    """Grupos completos del guion y {índice: grupo más externo que acaba ahí}; marca las órdenes que abren uno."""
+    abiertos = []
+    grupos = []
+    acaban = {}
+    funcion = False
+    tras_parentesis = False
+    for indice, elemento in enumerate(guion):
+        if elemento == "(":
+            abiertos.append(Grupo("(", indice, ""))
+            tras_parentesis = True
+            continue
+        if elemento == ")":
+            while abiertos:
+                grupo = abiertos.pop()
+                if grupo.tipo == "(":
+                    siguiente = guion[indice + 1] if indice + 1 < len(guion) else None
+                    grupo.fin = indice
+                    grupo.despues = siguiente.antes if isinstance(siguiente, Orden) else ""
+                    grupos.append(grupo)
+                    acaban[indice] = grupo
+                    break
+            tras_parentesis = False
+            continue
+        if elemento == FUNCION:
+            funcion = True
+            continue
+        orden = elemento
+        antes = orden.antes
+        if tras_parentesis:
+            # Lo que precede al `(` queda en la primera orden de dentro.
+            abiertos[-1].antes = orden.antes
+            orden.inicio_de_grupo = True
+            antes = ""
+            tras_parentesis = False
+        palabras = orden.palabras
+        posicion = 0
+        while posicion < len(palabras) and palabras[posicion].es_literal():
+            texto = palabras[posicion].visible()
+            if texto == "function":
+                funcion = True
+                posicion += 2  # y su nombre
+                continue
+            if texto in ABREN_GRUPO:
+                orden.inicio_de_grupo = True
+            if texto == "{" or texto in ABREN_BLOQUE:
+                abiertos.append(Grupo(texto, indice, antes if posicion == 0 else "", funcion and texto == "{"))
+                if texto == "{":
+                    funcion = False
+            elif texto == "}" or texto in CIERRAN_BLOQUE:
+                if abiertos and abiertos[-1].tipo != "(":
+                    grupo = abiertos.pop()
+                    grupo.fin = indice
+                    grupo.despues = orden.despues if posicion == len(palabras) - 1 else ""
+                    grupos.append(grupo)
+                    acaban[indice] = grupo
+            elif texto not in RESERVADAS:
+                break
+            if texto in ("for", "select", "case"):
+                break
+            posicion += 1
+    return grupos, acaban
+
+
+def grupos_en_subshell(guion):
+    """Lo que bash ejecuta en un subshell sin `( )`: un grupo o bloque en una tubería y una lista `&&`/`||`
+    en segundo plano (entera: un `cd` suyo vale dentro de ella, pero no fuera). Devuelve
+    ({índice: subshells que empiezan ahí}, {índice: subshells que acaban ahí})."""
+    grupos, acaban = grupos_del_guion(guion)
+    tramos = []  # (inicio, fin) de cada subshell
+    marcados = []
+
+    def marcar(grupo):
+        if grupo.tipo != "(" and not grupo.funcion and all(grupo is not otro for otro in marcados):
+            marcados.append(grupo)
+            tramos.append((grupo.inicio, grupo.fin))
+
+    def lista_en_segundo_plano(inicio, antes, fin):
+        # Hacia atrás por la lista `a && b | c &`: todo va en el mismo subshell.
+        while antes in Y_O and inicio > 0:
+            previo = guion[inicio - 1]
+            grupo = acaban.get(inicio - 1)
+            if grupo is not None:
+                inicio, antes = grupo.inicio, grupo.antes
+            elif isinstance(previo, Orden):
+                inicio, antes = inicio - 1, previo.antes
+                if previo.inicio_de_grupo:
+                    break
+            else:
+                break
+        tramos.append((inicio, fin))
+
+    for grupo in grupos:
+        if grupo.antes in TUBERIA or grupo.despues in TUBERIA + ("&",):
+            marcar(grupo)
+        if grupo.despues == "&":
+            lista_en_segundo_plano(grupo.inicio, grupo.antes, grupo.fin)
+    for indice, orden in enumerate(guion):
+        if isinstance(orden, Orden) and orden.despues == "&" and indice not in acaban:
+            if orden.inicio_de_grupo:
+                tramos.append((indice, indice))
+            else:
+                lista_en_segundo_plano(indice, orden.antes, indice)
+    entran = {}
+    salen = {}
+    for inicio, fin in tramos:
+        entran[inicio] = entran.get(inicio, 0) + 1
+        salen[fin] = salen.get(fin, 0) + 1
+    return entran, salen
 
 
 class Analisis:
@@ -684,15 +833,25 @@ class Analisis:
         if nivel > MAX_NIVEL:
             raise ErrorLectura("demasiado anidado")
         pila = []
-        for orden in guion:
+
+        def entrar():
+            pila.append((entorno.carpeta, dict(entorno.variables), list(entorno.pila),
+                         list(entorno.dudosas), list(entorno.pendientes)))
+
+        def salir():
+            if pila:
+                (entorno.carpeta, entorno.variables, entorno.pila,
+                 entorno.dudosas, entorno.pendientes) = pila.pop()
+
+        entran, salen = grupos_en_subshell(guion)
+        for indice, orden in enumerate(guion):
+            for _ in range(entran.get(indice, 0)):
+                entrar()
             if orden == "(":
-                pila.append((entorno.carpeta, dict(entorno.variables), list(entorno.pila),
-                             list(entorno.dudosas), list(entorno.pendientes)))
+                entrar()
                 entorno.funcion = False
             elif orden == ")":
-                if pila:
-                    (entorno.carpeta, entorno.variables, entorno.pila,
-                     entorno.dudosas, entorno.pendientes) = pila.pop()
+                salir()
             elif orden == FUNCION:
                 entorno.funcion = True
             else:
@@ -700,6 +859,8 @@ class Analisis:
                 self.sustituciones(orden, entorno, nivel)
                 self.ejecutar(orden, entorno, nivel)
                 self.escrituras(orden, entorno)
+            for _ in range(salen.get(indice, 0)):
+                salir()
 
     def bloques(self, orden, entorno):
         """Sigue las cadenas `&&` y los bloques para saber qué `cd` han ocurrido seguro."""
@@ -782,15 +943,20 @@ class Analisis:
             ficheros[clave] = texto
 
     def cambiar_carpeta(self, nombre, argumentos, orden, entorno):
-        # En una tubería o en segundo plano el cambio no sale de su subshell; tras `||` es el caso de error.
-        if orden.antes in TUBERIA + ("||",) or orden.despues in TUBERIA + ("&",):
+        # En una tubería o en segundo plano el cambio no sale de su subshell.
+        # Si la orden abre un grupo, el operador de delante es del grupo (que, si hace falta, ya va en subshell).
+        antes = "" if orden.inicio_de_grupo else orden.antes
+        if antes in TUBERIA or orden.despues in TUBERIA + ("&",):
             return
         textos = [self.expandir(palabra, entorno) for palabra in argumentos]
         while textos and textos[0] in ("-L", "-P", "-e", "-@", "--", "-n"):
             textos = textos[1:]
         anteriores = [entorno.carpeta, *entorno.dudosas]
+        # Tras `||` solo ocurre si lo anterior falla: la carpeta nueva es otra posible, sin sustituir a la actual.
+        quiza = antes == "||"
         if nombre == "popd":
-            destino = entorno.pila.pop() if entorno.pila and not textos else (None, [])
+            destino = (entorno.pila[-1] if quiza else entorno.pila.pop()) if entorno.pila and not textos \
+                else (None, [])
             nuevas = [destino[0], *destino[1]]
         else:
             if not textos:
@@ -805,15 +971,19 @@ class Analisis:
             for anterior in anteriores:
                 nueva = None if destino is None else unir(anterior, destino)
                 nuevas.append(None if nueva is None or len(nueva) > MAX_RUTA else os.path.normpath(nueva))
+        if quiza:
+            entorno.variables["OLDPWD"] = None
+            entorno.posibles(nuevas)
+            return
         if nombre == "pushd":
             entorno.pila.append((entorno.carpeta, list(entorno.dudosas)))
         entorno.variables["OLDPWD"] = entorno.carpeta
         entorno.carpeta = nuevas[0]
         entorno.dudosas = []
         entorno.posibles(nuevas[1:])
-        if orden.antes == "&&" or entorno.bloque:
+        if antes == "&&" or entorno.bloque:
             if len(entorno.pendientes) < MAX_PENDIENTES:
-                entorno.pendientes.append((orden.antes == "&&", entorno.bloque, anteriores))
+                entorno.pendientes.append((antes == "&&", entorno.bloque, anteriores))
             else:
                 entorno.posibles(anteriores)
 
@@ -841,6 +1011,10 @@ class Analisis:
                             p.visible().startswith(("-C", "-D", "--chdir")) for p in saltadas):
                         carpeta = None
                         alternativas = []
+                    # `env -i`/`-u` y `sudo` pueden cambiar HOME y con ella la configuración del usuario.
+                    if nombre in ("sudo", "doas") or nombre == "env" and any(
+                            p.visible().startswith("-") for p in saltadas):
+                        temporales[ENTORNO_CAMBIADO] = None
                     resto = palabras[indice:]
                     if nombre == "xargs" and os.path.basename(resto[0].visible()) == "git":
                         resto = resto + [Palabra([Parte("xargs")])]  # argumentos que llegan por la entrada
@@ -863,7 +1037,10 @@ class Analisis:
             self.shell(orden, argumentos, entorno, (carpeta, alternativas), temporales, nivel)
         elif nombre == "eval":
             texto = " ".join(self.texto_de_guion(p, entorno) for p in argumentos)
+            previas = [entorno.carpeta, *entorno.dudosas]
             self.recorrer(Lector(texto, nivel).guion(), entorno, nivel + 1)
+            if orden.antes == "||":  # quizá no se ejecute: también se puede seguir donde se estaba
+                entorno.posibles(previas)
         elif nombre == "git":
             self.anotar_git(argumentos, entorno, (carpeta, alternativas), temporales)
         elif nombre == "gh":
@@ -906,6 +1083,11 @@ class Analisis:
         for nombre in ("GIT_DIR", "GIT_WORK_TREE"):
             if nombre in temporales or nombre in entorno.variables:
                 variables[nombre] = temporales.get(nombre, entorno.variables.get(nombre))
+        config_propia = any(config_de_filtros_por_variable(nombre) for nombre in [*temporales, *entorno.variables])
+
+        def toca_filtros(clave):
+            return clave is None or clave.partition("=")[0].lower().startswith(CLAVES_DE_FILTROS)
+
         indice = 0
         while indice < len(argumentos):
             palabra = argumentos[indice]
@@ -921,8 +1103,15 @@ class Analisis:
             elif opcion in ("--git-dir", "--work-tree"):
                 variables["GIT_DIR" if opcion == "--git-dir" else "GIT_WORK_TREE"] = valor
                 indice += 1
-            elif opcion in ("-c", "--namespace", "--config-env"):
+            elif opcion in ("-c", "--config-env"):
+                config_propia = config_propia or toca_filtros(valor)
                 indice += 1
+            elif opcion in ("--namespace", "--attr-source"):
+                config_propia = config_propia or opcion == "--attr-source"
+                indice += 1
+            elif opcion.startswith(("--config-env=", "--attr-source=")):
+                config_propia = config_propia or opcion.startswith("--attr-source=") or toca_filtros(
+                    self.expandir(palabra.tras(len("--config-env=")), entorno))
             else:
                 for larga, nombre in (("--git-dir=", "GIT_DIR"), ("--work-tree=", "GIT_WORK_TREE")):
                     if opcion.startswith(larga):
@@ -942,16 +1131,42 @@ class Analisis:
         resto = [(p, None if tiene_llaves(p) else self.expandir(p, entorno)) for p in argumentos[indice + 1:]]
         if variables:
             alternativas = []
-        self.git.append(Git(suborden, carpeta, resto, variables, entorno.comun["repo_nuevo"], not indice,
-                            alternativas, dict(entorno.comun["ficheros"])))
+        llamada = Git(suborden, carpeta, resto, variables, entorno.comun["repo_nuevo"], not indice,
+                      alternativas, dict(entorno.comun["ficheros"]))
+        llamada.config_propia = config_propia
+        self.git.append(llamada)
+
+    def contenido(self, palabra, orden, entorno):
+        """Lo que gh leerá del fichero (o de la entrada estándar) que nombra `palabra`; None si no se sabe."""
+        if self.expandir(palabra, entorno) in ENTRADA_ESTANDAR:
+            return self.entrada(orden, entorno)
+        return self.leer(palabra, entorno)
+
+    def repo_por_entorno(self, gh, entorno, temporales):
+        """Sin repo en la orden: el de GH_REPO o, si no lo hay, el de la carpeta."""
+        if "GH_REPO" in temporales or "GH_REPO" in entorno.variables:
+            gh.repo = temporales.get("GH_REPO", entorno.variables.get("GH_REPO"))
+            gh.repo_desconocido = gh.repo is None
+        else:
+            gh.repo = os.environ.get("GH_REPO") or None
 
     def anotar_gh(self, orden, argumentos, entorno, lugar, temporales):
         carpeta, alternativas = lugar
         gh = Gh(carpeta, orden.tramos if orden.fuente is self.comando else [])
         gh.alternativas = alternativas
+        if argumentos and self.expandir(argumentos[0], entorno) == "api":
+            self.anotar_gh_api(gh, orden, argumentos[1:], entorno, temporales)
+            return
         grupo = verbo = url = repo = None
         cuerpos = []
+        relleno = {}  # opción --fill* -> si queda activada
+        dados = set()  # "t" (título) y "b" (cuerpo) escritos en la orden
         indice = 0
+
+        def activada(valor):
+            texto = self.expandir(valor, entorno)
+            return texto is None or texto.lower() not in ("false", "f", "0")
+
         while indice < len(argumentos):
             palabra = argumentos[indice]
             opcion = palabra.prefijo()
@@ -965,10 +1180,18 @@ class Analisis:
                         repo = valor
                     elif valor is not None:
                         cuerpos.append((nombre == "--body-file", valor))
+                        dados.add("t" if nombre == "--title" else "b")
+                elif nombre in GH_RELLENO:
+                    relleno[nombre] = not igual or activada(palabra.tras(len(nombre) + 1))
             elif opcion.startswith("-") and len(opcion) > 1:
                 con_valor = GH_CON_VALOR.get(verbo, GH_CON_VALOR_RESTO) if verbo else "R"
                 for posicion in range(1, len(opcion)):
                     letra = opcion[posicion]
+                    if letra == "f":
+                        if opcion[posicion + 1:posicion + 2] == "=":
+                            relleno["--fill"] = activada(palabra.tras(posicion + 2))
+                            break
+                        relleno["--fill"] = True
                     if letra not in con_valor:
                         continue
                     pegado = palabra.tras(posicion + 1)
@@ -981,6 +1204,7 @@ class Analisis:
                         repo = pegado
                     elif letra in "bFt" and pegado is not None:
                         cuerpos.append((letra == "F", pegado))
+                        dados.add("t" if letra == "t" else "b")
                     break
             else:
                 texto = self.expandir(palabra, entorno)
@@ -1004,24 +1228,124 @@ class Analisis:
         elif repo is not None:
             gh.repo = self.expandir(repo, entorno)
             gh.repo_desconocido = gh.repo is None
-        elif "GH_REPO" in temporales or "GH_REPO" in entorno.variables:
-            gh.repo = temporales.get("GH_REPO", entorno.variables.get("GH_REPO"))
-            gh.repo_desconocido = gh.repo is None
         else:
-            gh.repo = os.environ.get("GH_REPO") or None
+            self.repo_por_entorno(gh, entorno, temporales)
         propio = entorno.copia()
         propio.carpeta = carpeta
         for es_fichero, palabra in cuerpos:
-            if not es_fichero:
-                texto = self.expandir(palabra, propio)
-            elif self.expandir(palabra, propio) in ENTRADA_ESTANDAR:
-                texto = self.entrada(orden, propio)
-            else:
-                texto = self.leer(palabra, propio)
+            texto = self.contenido(palabra, orden, propio) if es_fichero else self.expandir(palabra, propio)
             if texto is None:
                 gh.ilegible = True
             else:
                 gh.textos.append(texto)
+        if grupo == "pr" and verbo in ("create", "new") and any(relleno.values()) and dados != {"t", "b"}:
+            gh.ilegible = True
+        self.gh.append(gh)
+
+    def campo_de_api(self, valor, orden, entorno):
+        """Valor de un `-F`: si empieza por @, gh publica el contenido de ese fichero."""
+        if valor.prefijo().startswith("@"):
+            return self.contenido(valor.tras(1), orden, entorno)
+        texto = self.expandir(valor, entorno)
+        if texto is not None and texto.startswith("@"):
+            return self.contenido(Palabra([Parte("lit", texto[1:], citada=True)]), orden, entorno)
+        return texto
+
+    def anotar_gh_api(self, gh, orden, argumentos, entorno, temporales):
+        """`gh api` que escribe en issues o PR, o una mutación GraphQL."""
+        campos = []  # (es -F, palabra «clave=valor»)
+        opciones = {}  # --method, --input y --hostname
+        ruta = None
+        indice = 0
+        while indice < len(argumentos):
+            palabra = argumentos[indice]
+            opcion = palabra.prefijo()
+            siguiente = argumentos[indice + 1] if indice + 1 < len(argumentos) else None
+            nombre = valor = None
+            if opcion.startswith("--"):
+                larga, igual, _ = opcion.partition("=")
+                if larga in GH_API_CON_VALOR:
+                    nombre = larga
+                    valor = palabra.tras(len(larga) + 1) if igual else siguiente
+                    indice += 0 if igual else 1
+            elif opcion.startswith("-") and len(opcion) > 1:
+                for posicion in range(1, len(opcion)):
+                    if opcion[posicion] not in GH_API_CORTAS:
+                        continue
+                    nombre = GH_API_CORTAS[opcion[posicion]]
+                    valor = palabra.tras(posicion + 1)
+                    if valor.prefijo().startswith("="):
+                        valor = valor.tras(1)
+                    if not valor.partes:
+                        valor = siguiente
+                        indice += 1
+                    break
+            elif ruta is None:
+                ruta = palabra
+            if valor is not None:
+                if nombre in ("--field", "--raw-field"):
+                    campos.append((nombre == "--field", valor))
+                else:
+                    opciones[nombre] = valor
+            indice += 1
+        if ruta is None or not (campos or "--input" in opciones):
+            return
+        propio = entorno.copia()
+        propio.carpeta = gh.carpeta
+        if "--method" in opciones:
+            metodo = self.expandir(opciones["--method"], propio)
+            if metodo is not None and metodo.upper() in ("GET", "HEAD"):
+                return
+        trozos = [self.expandir(Palabra([parte]), propio) for parte in ruta.partes]
+        destino = "".join(DESCONOCIDO if trozo is None else trozo for trozo in trozos)
+        url = re.match(r"(?i)https?://([^/]*)/", destino)
+        if url:
+            destino = destino[url.end():]
+        destino = destino.lstrip("/").split("?")[0]
+        if url:
+            servidor = url.group(1).lower()
+        else:  # sin URL completa decide GH_HOST; None si no se puede saber
+            servidor = temporales.get("GH_HOST", entorno.variables.get("GH_HOST", os.environ.get("GH_HOST", "")))
+        otro_servidor = servidor is None or servidor.lower() not in (("api.github.com",) if url else ("", "github.com"))
+        if url and otro_servidor:  # en GitHub Enterprise la API cuelga de /api
+            destino = re.sub(r"^api/(?:v3/|(?=graphql$))", "", destino)
+        leidos = []  # (clave o None, texto o None)
+        for es_campo, palabra in campos:
+            clave, igual, _ = palabra.prefijo().partition("=")
+            if not igual:
+                leidos.append((None, None))
+                continue
+            valor = palabra.tras(len(clave) + 1)
+            texto = self.campo_de_api(valor, orden, propio) if es_campo else self.expandir(valor, propio)
+            leidos.append((clave, texto))
+        if "--input" in opciones:
+            leidos.append((None, self.contenido(opciones["--input"], orden, propio)))
+        encaja = GH_API_TEXTO.match(destino)
+        if destino == "graphql":
+            # Sin clave conocida, el dato puede ser la propia consulta.
+            consultas = [texto for clave, texto in leidos if clave in ("query", None)]
+            if all(texto is not None and not re.search(r"\bmutation\b", texto) for texto in consultas):
+                return
+            gh.repo_desconocido = True
+        elif encaja:
+            duenyo, nombre = encaja.groups()
+            if (duenyo, nombre) == ("{owner}", "{repo}"):
+                self.repo_por_entorno(gh, entorno, temporales)
+            elif any(marca in duenyo + nombre for marca in (DESCONOCIDO, "{")):
+                gh.repo_desconocido = True
+            else:
+                gh.repo = duenyo + "/" + nombre
+        else:
+            primero = destino.split("/")[0]
+            if DESCONOCIDO not in destino or (primero != "repos" and DESCONOCIDO not in primero) \
+                    or GH_API_OTRO.match(destino):
+                return
+            gh.repo_desconocido = gh.ilegible = True  # puede ser un issue o un PR de cualquier repo
+        if "--hostname" in opciones or otro_servidor:
+            gh.repo_desconocido = True
+        gh.api = True
+        gh.textos.extend(texto for _, texto in leidos if texto is not None)
+        gh.ilegible = gh.ilegible or any(texto is None for _, texto in leidos)
         self.gh.append(gh)
 
 

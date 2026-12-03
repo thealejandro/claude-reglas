@@ -94,6 +94,22 @@ class GitHookTest(unittest.TestCase):
         base = self.git('rev-parse', 'HEAD~1').stdout.strip()
         self.assertEqual(self.push('refs/heads/rama', remoto=base).returncode, 1)
 
+    def test_pre_push_revisa_lo_que_introduce_un_merge(self):
+        self.git('checkout', '-q', '-b', 'lateral')
+        self.escribir('lateral.txt', 'nada\n')
+        self.git('add', 'lateral.txt')
+        self.git('commit', '-q', '-m', 'lateral')
+        self.git('checkout', '-q', 'main')
+        base = self.git('rev-parse', 'HEAD').stdout.strip()
+        self.git('checkout', '-q', '-b', 'rama')
+        self.git('merge', '-q', '--no-ff', '--no-commit', 'lateral')
+        self.escribir('resuelto.txt', 'valor = ghp_1234567890abcdef\n')  # reglas:permitir
+        self.git('add', 'resuelto.txt')
+        self.git('commit', '-q', '-m', 'merge')
+        resultado = self.push('refs/heads/rama', remoto=base)
+        self.assertEqual(resultado.returncode, 1)
+        self.assertIn('resuelto.txt:1', resultado.stderr)
+
     def test_fallo_interno_deja_pasar(self):
         resultado = self.hook('commit-msg', str(self.repo / 'no-existe'))
         self.assertEqual(resultado.returncode, 0)
