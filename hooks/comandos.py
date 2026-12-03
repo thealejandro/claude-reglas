@@ -941,17 +941,20 @@ class Analisis:
             ficheros[clave] = texto
 
     def cambiar_carpeta(self, nombre, argumentos, orden, entorno):
-        # En una tubería o en segundo plano el cambio no sale de su subshell; tras `||` es el caso de error.
+        # En una tubería o en segundo plano el cambio no sale de su subshell.
         # Si la orden abre un grupo, el operador de delante es del grupo (que, si hace falta, ya va en subshell).
         antes = "" if orden.inicio_de_grupo else orden.antes
-        if antes in TUBERIA + ("||",) or orden.despues in TUBERIA + ("&",):
+        if antes in TUBERIA or orden.despues in TUBERIA + ("&",):
             return
         textos = [self.expandir(palabra, entorno) for palabra in argumentos]
         while textos and textos[0] in ("-L", "-P", "-e", "-@", "--", "-n"):
             textos = textos[1:]
         anteriores = [entorno.carpeta, *entorno.dudosas]
+        # Tras `||` solo ocurre si lo anterior falla: la carpeta nueva es otra posible, sin sustituir a la actual.
+        quiza = antes == "||"
         if nombre == "popd":
-            destino = entorno.pila.pop() if entorno.pila and not textos else (None, [])
+            destino = (entorno.pila[-1] if quiza else entorno.pila.pop()) if entorno.pila and not textos \
+                else (None, [])
             nuevas = [destino[0], *destino[1]]
         else:
             if not textos:
@@ -966,6 +969,10 @@ class Analisis:
             for anterior in anteriores:
                 nueva = None if destino is None else unir(anterior, destino)
                 nuevas.append(None if nueva is None or len(nueva) > MAX_RUTA else os.path.normpath(nueva))
+        if quiza:
+            entorno.variables["OLDPWD"] = None
+            entorno.posibles(nuevas)
+            return
         if nombre == "pushd":
             entorno.pila.append((entorno.carpeta, list(entorno.dudosas)))
         entorno.variables["OLDPWD"] = entorno.carpeta
@@ -1028,7 +1035,10 @@ class Analisis:
             self.shell(orden, argumentos, entorno, (carpeta, alternativas), temporales, nivel)
         elif nombre == "eval":
             texto = " ".join(self.texto_de_guion(p, entorno) for p in argumentos)
+            previa = entorno.carpeta
             self.recorrer(Lector(texto, nivel).guion(), entorno, nivel + 1)
+            if orden.antes == "||":  # quizá no se ejecute: también se puede seguir donde se estaba
+                entorno.posibles([previa])
         elif nombre == "git":
             self.anotar_git(argumentos, entorno, (carpeta, alternativas), temporales)
         elif nombre == "gh":

@@ -541,6 +541,37 @@ class AntiFiltracionesTests(unittest.TestCase):
             with self.subTest(comando=comando):
                 self.assert_secreto(self.run_hook(comando), ruta)
 
+    def test_cd_tras_o_revisa_tambien_la_carpeta_nueva(self):
+        self.otro_repo()
+        for comando in ("[ -d nope ] || cd ../otro; git commit -m x",
+                        "[ -d nope ] ||\ncd ../otro\ngit commit -m x",
+                        "false || cd ../otro && git commit -m x",
+                        "false || pushd ../otro >/dev/null; git commit -m x",
+                        "false || builtin cd ../otro; git commit -m x",
+                        "false || eval 'cd ../otro'; git commit -m x",
+                        "false || { cd ../otro; }; git commit -m x",
+                        "false || cd ../otro; bash -c 'git commit -m x'"):
+            with self.subTest(comando=comando):
+                self.assert_secreto(self.run_hook(comando), "ajeno.txt")
+
+    def test_cd_tras_o_revisa_tambien_la_carpeta_anterior(self):
+        ruta = self.secreto_preparado()
+        self.carpeta_hermana()
+        for comando in ("true || cd ../plano; git commit -m x",
+                        "true || eval 'cd ../plano'; git commit -m x",
+                        "true || pushd ../plano; git commit -m x",
+                        "pushd . >/dev/null; true || popd; git commit -m x",
+                        "true || cd ../plano; cd . && git commit -m x"):
+            with self.subTest(comando=comando):
+                self.assert_secreto(self.run_hook(comando), ruta)
+
+    def test_cd_tras_o_sin_nada_que_revisar_no_pregunta(self):
+        self.carpeta_hermana()
+        for comando in ("true || cd ../plano; git commit -m x", "true || cd ../no-existe; git commit -m x",
+                        'true || cd "$NO_DEFINIDA"; git commit -m x'):
+            with self.subTest(comando=comando):
+                self.assert_passes(self.run_hook(comando))
+
     def test_cd_que_ha_ocurrido_seguro_no_revisa_la_carpeta_anterior(self):
         self.secreto_preparado()
         otro = self.otro_repo()
